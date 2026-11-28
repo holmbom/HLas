@@ -22,6 +22,10 @@ public:
     // av dekompression av resten av filen.
     ErrorCode init_layout(const ParsedHeader& header, const std::vector<Vlr>& vlrs);
 
+    // Samma sak ur en redan tolkad LAZ-VLR: itemlistan avgör vilka avkodare
+    // en chunk går genom.
+    ErrorCode init_layout(const ParsedHeader& header, const LazVlrData& laz);
+
     // Packar upp en ensam LayerChunked-chunk till `out`, som måste rymma
     // `expected_points * record_length()` byte.
     //
@@ -74,7 +78,12 @@ private:
     struct Layout {
         bool     valid = false;
         bool     has_rgb = false, has_byte = false;
+        bool     has_nir = false;   // RGBNIR14: rgb_size är 8, NIR i de två sista
         uint16_t point14_size = 0, rgb_size = 0, byte_size = 0;
+        // Itemversionerna ur LAZ-VLR:en, som 3 eller 4 (layered_item_version).
+        // Var och en gäller sitt eget item; Point14:s avgör dessutom vilken
+        // kontext de övriga itemen får — se item_context().
+        uint16_t point14_version = 0, rgb_version = 0, byte_version = 0;
     } layout_;
 
     std::vector<uint8_t>    decompressed_;

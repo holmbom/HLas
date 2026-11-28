@@ -219,6 +219,14 @@ void Point14Decoder::decompress(uint32_t& context, uint8_t* dest) {
         current_context_ = scanner_channel;
         last_item = contexts_[current_context_].last_item;
         set_scanner_channel(last_item, static_cast<uint8_t>(scanner_channel));
+
+        // Returerna nedan räknas mot den NYA kanalens senaste punkt, inte mot
+        // den vi kom ifrån — lpr ovan är det enda som hör till föregående punkt.
+        // För en kanal som just togs i bruk är de två samma post, men vid ett
+        // byte TILLBAKA till en använd kanal skiljer de sig, och med fel
+        // utgångsvärden väljs fel modell för allt som följer i chunken.
+        last_r = get_return_number(last_item);
+        last_n = get_number_of_returns(last_item);
     }
     context = current_context_;
     auto& cur = contexts_[current_context_];

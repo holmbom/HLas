@@ -90,6 +90,15 @@ private:
     std::vector<uint8_t> out_;
 };
 
+// Lägger en uint32 sist i `out`, little endian — formen för lagerlängderna i
+// en chunks lagerhuvud.
+inline void put_u32_le(std::vector<uint8_t>& out, uint32_t v) {
+    out.push_back(static_cast<uint8_t>(v));
+    out.push_back(static_cast<uint8_t>(v >> 8));
+    out.push_back(static_cast<uint8_t>(v >> 16));
+    out.push_back(static_cast<uint8_t>(v >> 24));
+}
+
 } // namespace HLas::detail::laz
 
 #endif // HLAS_HAVE_LAZ

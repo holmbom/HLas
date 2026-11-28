@@ -29,7 +29,9 @@ void RGB14Decoder::init_context(uint32_t ctx, const uint16_t* seed_item) {
     for (auto& m : c.m_rgb_diff) m.init(256);
 }
 
-void RGB14Decoder::init_chunk(const uint8_t*& ptr, const uint8_t* seed, uint32_t context) {
+void RGB14Decoder::init_chunk(const uint8_t*& ptr, const uint8_t* seed, uint32_t context,
+                              uint16_t version) {
+    version_ = version;
     if (num_bytes_RGB_ > 0) {
         layer_bytes_.resize(num_bytes_RGB_);
         std::memcpy(layer_bytes_.data(), ptr, num_bytes_RGB_);
@@ -48,37 +50,20 @@ void RGB14Decoder::init_chunk(const uint8_t*& ptr, const uint8_t* seed, uint32_t
 }
 
 void RGB14Decoder::decompress(uint32_t context, uint8_t* dest) {
-    // Tomt lager: färgen upprepas ur FÖREGÅENDE kanals tillstånd, och kanalen
-    // byts inte. Kontrollen ligger före kanalhanteringen av just det skälet —
-    // referensen returnerar här innan den rör last_channel_.
+    // Tomt lager: färgen ändras aldrig i chunken, så varje kontext som tagits
+    // i bruk bär seed-färgen och kanalbytet påverkar inte utdata.
     if (!changed_RGB_) {
         std::memcpy(dest, contexts_[current_context_].last_item, 6);
         return;
     }
 
-    auto& ctx = contexts_[context & 3u];
-
-    // FORMATETS EGENDOMLIGHET, och den måste speglas.
-    //
-    // `last` pekar på FÖREGÅENDE kanals färg. Bara om den nya kanalen är
-    // oanvänd flyttas pekaren till den egna. Byter man till en kanal som REDAN
-    // använts fortsätter alltså både prediktionen och tillbakaskrivningen mot
-    // den andra kanalens färg — medan MODELLERNA hämtas ur den nya kanalen.
-    //
-    // Det är formatets beteende i v3, och andra läsare tolkar filerna så.
-    // HLas gjorde "rätt" fram till 1.1.2 och avkodade därför flerkanaliga
-    // format 7-filer FEL. Hittat genom att skriva kodaren och jämföra mot en
-    // gyllene vektor med både RGB och kanalbyten.
-    uint16_t* last_item = contexts_[current_context_].last_item;
-    if ((context & 3u) != current_context_) {
-        current_context_ = context & 3u;
-        if (ctx.unused) {
-            uint16_t seed[3];
-            std::memcpy(seed, last_item, 6);
-            init_context(current_context_, seed);
-            last_item = ctx.last_item;
-        }
-    }
+    // Kontextbytet — se switch_item_context(). Modellerna är den nya
+    // kontextens, prediktionen och tillbakaskrivningen går mot `last_item`.
+    uint16_t* last_item = contexts_[switch_item_context(
+        contexts_, current_context_, context, version_,
+        [this](uint32_t to, uint32_t from) { init_context(to, contexts_[from].last_item); })]
+        .last_item;
+    auto& ctx = contexts_[current_context_];
 
     {
         uint32_t sym = dec_RGB_.decodeSymbol(ctx.m_byte_used);
@@ -153,7 +138,7 @@ void RGB14Decoder::decompress(uint32_t context, uint8_t* dest) {
         }
 
         std::memcpy(dest, item, 6);
-        // Skrivs tillbaka dit `last_item` pekar — se kommentaren ovan.
+        // Skrivs tillbaka dit `last_item` pekar.
         std::memcpy(last_item, item, 6);
     }
 }

@@ -8,8 +8,8 @@
 
 #define HLAS_VERSION_MAJOR 1
 #define HLAS_VERSION_MINOR 1
-#define HLAS_VERSION_PATCH 6
-#define HLAS_VERSION_STRING "1.1.6"
+#define HLAS_VERSION_PATCH 7
+#define HLAS_VERSION_STRING "1.1.7"
 
 namespace HLas {
 
@@ -826,6 +826,14 @@ public:
     // bär en kod, när anropet lyckades och när felet inte var nätets.
     NetError last_net_error() const;
 
+    // VLR:erna ur filens header, i filordning — samma form som Reader::vlr().
+    // Pekarna gäller tills läsaren stängs eller öppnas på nytt. En stängd eller
+    // flyttad läsare har noll VLR:er, och ett index utanför listan ger en tom
+    // VlrInfo. Behövs bland annat för att lämna källans Extra Bytes-VLR vidare
+    // till create_like().
+    uint32_t vlr_count() const;
+    VlrInfo  vlr(uint32_t index) const;
+
     const Header& header() const;
 
     // Octreets form
@@ -989,7 +997,7 @@ private:
 // format 0, som vore mindre: där delar klassificeringen byte med flaggbitar, så
 // klasser över 31 förvanskas. Verkliga filer använder dem — Autzen har 64, 65,
 // 73, 76, 77. I FULL följer formatet källan, och filversionen följer formatet:
-// LAS 1.2 för punktformat 0–3, LAS 1.4 för 6 och 7.
+// LAS 1.2 för punktformat 0–3, LAS 1.4 för 6, 7 och 8.
 //
 // Skrivningen är strömmande: write() får anropas hur många gånger som helst,
 // och headern skrivs om vid close() med verkligt antal och verklig utbredning.
@@ -1016,12 +1024,15 @@ enum class WriteMode : uint8_t {
     // Kräver create_like(): posterna är heltal relativt källans skala och
     // offset, så en annan kvantisering skulle ge tyst fel geometri.
     //
-    // Stöder källformat 0–3, 6 och 7. Format 4 och 5 kräver Wavepacket13 och
-    // 8–10 kräver RGBNIR14 eller Wavepacket14 — ingen av dem finns som kodare,
-    // och det finns ingen testfil att verifiera mot. De avvisas därför med
-    // UnsupportedPointFormat i stället för att tappa fält: en översättning
-    // mellan formaten vore en KONVERTERING och inte ett bevarande, och den
-    // frågan hör inte hemma bakom ett läge som heter FULL.
+    // Stöder källformat 0–3, 6, 7 och 8. Format 4, 5, 9 och 10 bär vågformsdata
+    // (Wavepacket13 respektive Wavepacket14), som inte finns som kodare. De
+    // avvisas därför med UnsupportedPointFormat i stället för att tappa fält:
+    // en översättning mellan formaten vore en KONVERTERING och inte ett
+    // bevarande, och den frågan hör inte hemma bakom ett läge som heter FULL.
+    //
+    // Extra byte — det posten bär utöver formatets baslängd — bevaras för
+    // punktformat 6, 7 och 8, genom den create_like() som tar källans VLR:er.
+    // För format 0–3 avvisas en källa med extra byte.
     Full,
 };
 
@@ -1062,13 +1073,34 @@ public:
     // exakt likadant som i originalet och inga avrundningsfel införs.
     //
     // I FULL ärvs även punktformatet, och det är hela poängen: posterna skrivs
-    // igenom oförändrade. Källformat 0–3, 6 och 7 stöds; andra ger
-    // UnsupportedPointFormat, liksom extra bytes. Filversionen följer formatet:
-    // LAS 1.2 för 0–3, LAS 1.4 för 6 och 7. `global_encoding` och
+    // igenom oförändrade. Källformat 0–3, 6, 7 och 8 stöds; andra ger
+    // UnsupportedPointFormat. En källa med extra byte avvisas också här — den
+    // skrivs med varianten nedan, som tar källans VLR:er. Filversionen följer
+    // formatet: LAS 1.2 för 0–3, LAS 1.4 för 6, 7 och 8. `global_encoding` och
     // `file_source_id` ärvs från källan — det förra för att bit 0 bär GPS-tidens
     // typ, och en nolla där gör tiderna feltolkade av den som läser.
     Status create_like(const char* path, const Header& source,
                        WriteMode mode = WriteMode::Lite);
+
+    // Som ovan, men med källans VLR:er — vägen för en källa med extra byte.
+    //
+    // I FULL bevaras då punktformat 6, 7 och 8 med extra byte: posten skrivs med
+    // sin fulla längd, och källans Extra Bytes-VLR (user id "LASF_Spec",
+    // record id 4) följer med till utdatafilen så att en läsare kan tolka
+    // fälten. Det som följer med är VLR:ens DATA, byte för byte — alltså
+    // fältbeskrivningarna. VLR-huvudets fritextfält bär VlrInfo inte, så det
+    // skrivs som "Extra Bytes". Finns flera sådana VLR:er tas den första.
+    // Alla andra VLR:er i listan ignoreras. Saknar listan en sådan VLR
+    // skrivs de extra byten ändå, utan beskrivning — precis som i källan.
+    //
+    // Listan kopieras vid anropet och behöver inte leva längre än det.
+    // Punktformat 0–3 med extra byte ger UnsupportedPointFormat. I LITE
+    // ignoreras listan: posten är alltid 30 byte.
+    //
+    // En fil som redan är öppen i skrivaren stängs först, också när källan
+    // sedan avvisas — skrivaren står aldrig kvar på den gamla filen.
+    Status create_like(const char* path, const Header& source, WriteMode mode,
+                       const VlrInfo* vlrs, uint32_t vlr_count);
 
     // Skriver `count` punkter. `classification` får vara nullptr (blir 0).
     // Får anropas flera gånger. Alltid LITE — fyra doubles kan inte bära mer.
@@ -1137,6 +1169,11 @@ public:
     // I FULL ärvs även punktformatet. Se WriteMode.
     Status create_like(const char* path, const Header& source,
                        WriteMode mode = WriteMode::Lite);
+
+    // Med källans VLR:er — vägen för en källa med extra byte. Samma mening
+    // som LasWriter::create_like() med fem argument.
+    Status create_like(const char* path, const Header& source, WriteMode mode,
+                       const VlrInfo* vlrs, uint32_t vlr_count);
 
     // Alltid LITE — fyra doubles kan inte bära mer.
     Status write(const double* x, const double* y, const double* z,

@@ -6,6 +6,8 @@
 //   curl -o las/autzen.laz                    https://s3.amazonaws.com/hobu-lidar/autzen.laz
 //   curl -o las/autzen-classified.laz         https://s3.amazonaws.com/hobu-lidar/autzen-classified.laz
 //   curl -o las/autzen-classified.copc.laz    https://s3.amazonaws.com/hobu-lidar/autzen-classified.copc.laz
+//   curl -L -o las/eb-f6.laz        https://raw.githubusercontent.com/hobuinc/untwine/main/test/data/eb.laz
+//   curl -L -o las/eb-f8-small.laz  https://raw.githubusercontent.com/laspy/laspy/master/tests/data/append-bug.laz
 //
 // las/autzen.las är okomprimerad och genereras ur autzen.laz — det finns ingen
 // publik .las att hämta. Se tools/make_las.cpp.
@@ -127,6 +129,36 @@ inline constexpr const char* kCopc = "las/autzen-classified.copc.laz";
 
 // COPC LAZ 1.4, format 7 — samma område, annan klassningskörning
 inline constexpr const char* kCopcAlt = "las/autzen-classified.laz";
+
+// Extra byte i de nya punktformaten, skrivna av andra verktyg än vårt.
+//
+// kEbF6: LAS 1.4, punktformat 6 med 16 extra byte (två float64), en chunk,
+// 9310 punkter. LAZ-items: Point14 och Byte14.
+//
+// kEbF8: LAS 1.4, punktformat 8 med 3 extra byte (uint16 och uint8), en chunk,
+// 37805 punkter. LAZ-items: Point14, RGBNIR14 och Byte14.
+//
+// Facit är FNV-1a (64 bitar) över alla uppackade poster i filordning, räknat
+// på vad referensimplementationen packar upp — och en andra, oberoende
+// avkodare ger samma byte. Summan är alltså inte vår egen utdata.
+inline constexpr const char* kEbF6 = "las/eb-f6.laz";
+inline constexpr uint64_t kEbF6Count     = 9310;
+inline constexpr uint16_t kEbF6RecLen    = 46;
+inline constexpr uint16_t kEbF6Extra     = 16;
+inline constexpr uint64_t kEbF6RecordFnv = 0x3827d74e5dce6e78ull;
+
+inline constexpr const char* kEbF8 = "las/eb-f8-small.laz";
+inline constexpr uint64_t kEbF8Count     = 37805;
+inline constexpr uint16_t kEbF8RecLen    = 41;
+inline constexpr uint16_t kEbF8Extra     = 3;
+inline constexpr uint64_t kEbF8RecordFnv = 0x3f7150bfb85f3a9bull;
+
+// FNV-1a över en byteföljd — för jämförelsen mot facit ovan.
+inline uint64_t fnv1a64(const uint8_t* p, size_t n) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 0x100000001b3ull; }
+    return h;
+}
 
 // --- Fakta som gäller alla fyra filerna (samma punktmoln, Autzen Stadium) ---
 inline constexpr uint64_t kPointCount = 10653336;

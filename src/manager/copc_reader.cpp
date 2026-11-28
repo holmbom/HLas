@@ -4,6 +4,7 @@
 #include "geometry.h"
 #include "header_parser.h"
 #include "vlr_parser.h"
+#include "vlr_info.h"
 #include "copc_index.h"
 #include "copc_query.h"
 #include "dem.h"
@@ -43,6 +44,11 @@ struct CopcReader::Impl {
     detail::LazReader           laz;
 #endif
     bool                        is_open = false;
+    // Headerblocket fram till punktdatan, och VLR:erna som pekar in i det.
+    // Behålls efter öppningen så att vlr() har något att peka på; en
+    // datakälla över nätet har ingen mappad fil att låna ur.
+    std::vector<uint8_t>        vlr_block;
+    std::vector<detail::Vlr>    vlrs;
     int                         max_connections = 4;
     // Lagras ALLTID, även i ett bygge utan nät. Structen och settern finns i
     // båda fallen — annars hade ett program inte gått att kompilera mot ett
@@ -117,6 +123,8 @@ struct CopcReader::Impl {
     void reset_keep_error() {
         source.reset();
         nodes.clear();
+        vlrs.clear();
+        vlr_block.clear();
         info = detail::CopcInfo{};
         parsed = detail::ParsedHeader{};
         pub_header = Header{};
@@ -185,16 +193,16 @@ Status CopcReader::Impl::open_source(std::unique_ptr<detail::ByteSource> src) {
         return Status::CorruptFile;
     }
 
-    std::vector<detail::Vlr> vlrs;
+    std::vector<detail::Vlr> head_vlrs;
     ec = detail::parse_vlrs(head.data(), head.size(),
-                            parsed.header_size, parsed.num_vlrs, vlrs);
+                            parsed.header_size, parsed.num_vlrs, head_vlrs);
     if (ec != detail::ErrorCode::Ok) {
         fail(detail::error_message(ec), src->last_failure());
         reset_keep_error();
         return to_status(ec);
     }
 
-    ec = laz.init_layout(parsed, vlrs);
+    ec = laz.init_layout(parsed, head_vlrs);
     if (ec != detail::ErrorCode::Ok) {
         fail(detail::error_message(ec), src->last_failure());
         reset_keep_error();
@@ -219,6 +227,11 @@ Status CopcReader::Impl::open_source(std::unique_ptr<detail::ByteSource> src) {
     h.max_z = p.max_z; h.min_z = p.min_z;
     h.is_laz = p.is_laz;
     h.num_vlrs = p.num_vlrs; h.num_evlrs = p.num_evlrs;
+
+    // VLR:erna pekar in i `head`. Att flytta en vector flyttar inte dess
+    // buffert, så pekarna gäller också efter flytten in i vlr_block.
+    vlr_block = std::move(head);
+    vlrs = std::move(head_vlrs);
 
     source = std::move(src);
     is_open = true;
@@ -607,6 +620,8 @@ void CopcReader::close() {
     if (impl_) {
         impl_->source.reset();
         impl_->nodes.clear();
+        impl_->vlrs.clear();
+        impl_->vlr_block.clear();
         impl_->info = detail::CopcInfo{};
         impl_->parsed = detail::ParsedHeader{};
         impl_->pub_header = Header{};
@@ -629,6 +644,15 @@ long CopcReader::last_http_status() const {
 
 NetError CopcReader::last_net_error() const {
     return impl_ ? impl_->last_net_error : NetError::None;
+}
+
+uint32_t CopcReader::vlr_count() const {
+    return impl_ ? static_cast<uint32_t>(impl_->vlrs.size()) : 0;
+}
+
+VlrInfo CopcReader::vlr(uint32_t index) const {
+    if (!impl_) return VlrInfo{};   // flyttad-från
+    return detail::vlr_info_at(impl_->vlrs, index);
 }
 
 const Header& CopcReader::header() const {

@@ -1,11 +1,15 @@
 #include "HLas.h"
 #include "point_encode.h"
+#include "full_source.h"
 #ifdef HLAS_HAVE_LAZ
 #include "laz_header.h"
 #include "laz_chunk_table.h"
 #include "laz/point14_encoder.h"
 #include "laz/rgb14_encoder.h"
+#include "laz/nir14_encoder.h"
+#include "laz/byte14_encoder.h"
 #include "laz/chunk_layers.h"
+#include "laz/item_context.h"
 #include "laz/point14_item.h"
 #include "laz/point10_encoder.h"
 #include "laz/point10_item.h"
@@ -20,6 +24,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace HLas {
@@ -77,6 +82,13 @@ struct LazWriter::Impl {
     // Punktformatet skrivaren producerar. LITE är alltid 6; FULL ärver källans.
     uint8_t     format = detail::kWritePointFormat;
     uint16_t    rec_len = detail::kWriteRecordLen;
+    // rec_len uppdelad: punktformatets egen längd och de extra byte som följer
+    // efter den. Extra byte finns bara i FULL, punktformat 6-8.
+    uint16_t    base_len = detail::kWriteRecordLen;
+    uint16_t    extra_bytes = 0;
+    // Källans Extra Bytes-VLR, färdig att skriva efter headern: 54 byte huvud
+    // plus data. Tom när filen inte ska ha någon.
+    std::vector<uint8_t> extra_vlr;
     // points_by_return. I LITE är allt retur 1 av 1 och tabellen härleds ur
     // antalet; i FULL måste den räknas, eftersom fördelningen kommer ur källan.
     uint64_t    by_return[15] = {};
@@ -87,6 +99,13 @@ struct LazWriter::Impl {
     uint16_t    src_file_source_id = 0;
 
     bool mode_full() const { return opt.mode == WriteMode::Full; }
+
+    // Gemensam väg för båda create_like(). `vlrs_given` skiljer varianten med
+    // VLR-lista från den utan, se plan_full_source().
+    static Status create_like(LazWriter& w, const char* path, const Header& source,
+                              WriteMode mode, const VlrInfo* vlrs, uint32_t vlr_count,
+                              bool vlrs_given);
+
     bool        offset_fixed = false;
     bool        open_ = false;
     bool        failed = false;
@@ -105,9 +124,14 @@ struct LazWriter::Impl {
     double      max_x = 0, max_y = 0, max_z = 0;
     bool        have_bounds = false;
 
-    // Punktformat 6-7: nio lager med var sin ström, plus RGB:s.
+    // Punktformat 6-8: nio lager med var sin ström, plus RGB:s, NIR:s och ett
+    // per extra byte.
     detail::laz::Point14Encoder p14;
     detail::laz::RGB14Encoder   rgb;
+    detail::laz::Nir14Encoder   nir;
+    detail::laz::Byte14Encoder  bytes14;
+    // Scannerkanalen i den senast kodade punkten i FULL, för item_context().
+    uint32_t                    prev_channel = 0;
 
     // Punktformat 0-3: EN gemensam ström som alla items skriver i, i den
     // ordning de står i LAZ-VLR:n. Kodarna äger den därför inte själva.
@@ -119,6 +143,14 @@ struct LazWriter::Impl {
     bool legacy() const   { return detail::legacy_point_format(format); }
     bool has_gps() const  { return format == 1 || format == 3; }
     bool has_rgb12() const { return format == 2 || format == 3; }
+    // Färgen ligger vid byte 30 i både format 7 och 8; i 8 följer NIR vid 36.
+    bool has_rgb14() const { return format == 7 || format == 8; }
+    bool has_nir14() const { return format == 8; }
+    // Har något av en LayerChunked-punkts items felat?
+    bool p14_items_failed() const {
+        return p14.failed() || (has_rgb14() && rgb.failed()) ||
+               (has_nir14() && nir.failed()) || (extra_bytes && bytes14.failed());
+    }
     bool                  chunk_open = false;
     uint32_t              chunk_points = 0;
     std::vector<uint8_t>  chunk_bytes;    // seed + antal + lager, hela chunken
@@ -155,18 +187,28 @@ bool LazWriter::Impl::create_file() {
     info.format = format;
     info.global_encoding = src_global_encoding;
     info.file_source_id = src_file_source_id;
+    info.extra_bytes = extra_bytes;
+    info.extra_vlr_len = static_cast<uint32_t>(extra_vlr.size());
     detail::build_laz_header(info, hdr);
     const size_t hdr_len = detail::las_header_size(format);
 
     // Payloaden växer med antalet items, så båda buffertarna dimensioneras för
     // det största formatet och bara den använda delen skrivs. Punktformat 3 har
-    // tre items, alltså 34 + 18 byte payload.
+    // tre items, och 7 och 8 med extra byte likaså — alltså 34 + 18 byte payload.
     uint8_t vlr[detail::kLazVlrHeaderSize + 52];
-    detail::build_laz_vlr(vlr, format);
-    const size_t vlr_len = detail::kLazVlrHeaderSize + detail::laz_vlr_payload(format);
+    static_assert(detail::laz_vlr_payload(3) <= 52 && detail::laz_vlr_payload(7, 1) <= 52 &&
+                  detail::laz_vlr_payload(8, 1) <= 52,
+                  "LAZ-VLR:ns buffert är för liten");
+    detail::build_laz_vlr(vlr, format, extra_bytes);
+    const size_t vlr_len = detail::kLazVlrHeaderSize
+                         + detail::laz_vlr_payload(format, extra_bytes);
 
+    // Ordningen är header, Extra Bytes-VLR, LAZ-VLR, chunk-tabellens position.
+    // Läsare letar upp VLR:erna på user id och record id, inte på plats.
     const int64_t placeholder = 0;
     if (std::fwrite(hdr, 1, hdr_len, f) != hdr_len ||
+        (!extra_vlr.empty() &&
+         std::fwrite(extra_vlr.data(), 1, extra_vlr.size(), f) != extra_vlr.size()) ||
         std::fwrite(vlr, 1, vlr_len, f) != vlr_len ||
         std::fwrite(&placeholder, 1, 8, f) != 8) {
         last_error = "could not write header";
@@ -207,10 +249,16 @@ bool LazWriter::Impl::start_chunk(const uint8_t* rec) {
     } else {
         chunk_bytes.insert(chunk_bytes.end(), 4, 0);   // platshållare för antalet
 
+        // Varje item får sin del av seed-posten och seed-punktens
+        // scannerkanal: färgen vid 30, NIR vid 36, de extra byten efter
+        // formatets baslängd.
+        const uint32_t ch = detail::laz::get_scanner_channel(rec);
         p14.start_chunk_item(rec);
-        if (format == 7)
-            rgb.start_chunk(rec + 30, detail::laz::get_scanner_channel(rec));
-        if (p14.failed() || (format == 7 && rgb.failed())) {
+        prev_channel = ch;
+        if (has_rgb14())  rgb.start_chunk(rec + 30, ch);
+        if (has_nir14())  nir.start_chunk(rec + 36, ch);
+        if (extra_bytes)  bytes14.start_chunk(rec + base_len, extra_bytes, ch);
+        if (p14_items_failed()) {
             last_error = "point encoder failed";
             return false;
         }
@@ -239,7 +287,9 @@ bool LazWriter::Impl::close_chunk() {
         // Allt eller inget: felar ett item skrivs ingen del av lagren, eftersom
         // en halv chunk avkodas utan fel men ger fel data.
         if (!detail::laz::append_chunk_layers(chunk_bytes, p14,
-                                              format == 7 ? &rgb : nullptr)) {
+                                              has_rgb14() ? &rgb : nullptr,
+                                              extra_bytes ? &bytes14 : nullptr,
+                                              has_nir14() ? &nir : nullptr)) {
             last_error = "point encoder failed";
             return false;
         }
@@ -297,10 +347,16 @@ bool LazWriter::Impl::add_point(const uint8_t* rec) {
             return false;
         }
     } else {
+        // De övriga itemen kodas inte i punktens kanal rakt av — se
+        // item_context(). Kanalen i föregående punkt avgör.
+        const uint32_t ch  = detail::laz::get_scanner_channel(rec);
+        const uint32_t ctx = detail::laz::item_context(prev_channel, ch);
+        prev_channel = ch;
         p14.encode_item(rec);
-        if (format == 7)
-            rgb.encode(detail::laz::get_scanner_channel(rec), rec + 30);
-        if (p14.failed() || (format == 7 && rgb.failed())) {
+        if (has_rgb14())  rgb.encode(ctx, rec + 30);
+        if (has_nir14())  nir.encode(ctx, rec + 36);
+        if (extra_bytes)  bytes14.encode(ctx, rec + base_len);
+        if (p14_items_failed()) {
             last_error = "point encoder failed";
             return false;
         }
@@ -332,9 +388,11 @@ bool LazWriter::Impl::finalize() {
             } else if (std::fwrite(table.data(), 1, table.size(), f) != table.size()) {
                 last_error = "write failed";
                 ok = false;
-            } else if (!seek64(f, detail::laz_point_data_offset(format)) ||
+            } else if (!seek64(f, detail::laz_point_data_offset(
+                                      format, extra_bytes,
+                                      static_cast<uint32_t>(extra_vlr.size()))) ||
                        std::fwrite(&table_pos, 1, 8, f) != 8) {
-                // Platshållaren vid 469 ersätts med den verkliga positionen, så
+                // Platshållaren efter LAZ-VLR:n ersätts med den verkliga positionen, så
                 // den färdiga filen aldrig innehåller ett -1 som en läsare måste
                 // leta upp i filens sista åtta byte.
                 last_error = "could not patch chunk table offset";
@@ -360,6 +418,8 @@ bool LazWriter::Impl::finalize() {
         info.have_bounds = have_bounds;
         info.global_encoding = src_global_encoding;
         info.file_source_id = src_file_source_id;
+        info.extra_bytes = extra_bytes;
+        info.extra_vlr_len = static_cast<uint32_t>(extra_vlr.size());
         if (mode_full()) {
             std::memcpy(info.by_return, by_return, sizeof by_return);
             info.by_return_valid = true;
@@ -440,6 +500,24 @@ Status LazWriter::create(const char* path, const LasWriter::Options& opt) {
     // 30-bytespost och RGB-kodaren att läsa förbi den.
     I.format = detail::kWritePointFormat;
     I.rec_len = detail::kWriteRecordLen;
+    I.base_len = detail::kWriteRecordLen;
+    // Extra byte och deras VLR följer inte med till nästa fil: en LITE-fil
+    // efter en FULL-fil med extra byte hade annars fått källans
+    // fältbeskrivning och ett Byte14-item den inte har data för.
+    I.extra_bytes = 0;
+    I.extra_vlr.clear();
+    // Alla kodare börjar om. Föregående fil kan ha slutat i ett fel mitt i en
+    // chunk, och då stängs chunken aldrig — en kodare som fortfarande står i
+    // den vägrar nästa start_chunk, och den nya filen hade gått förlorad på
+    // den gamlas fel.
+    I.p14     = detail::laz::Point14Encoder{};
+    I.rgb     = detail::laz::RGB14Encoder{};
+    I.nir     = detail::laz::Nir14Encoder{};
+    I.bytes14 = detail::laz::Byte14Encoder{};
+    I.p10     = detail::laz::Point10Encoder{};
+    I.gps11   = detail::laz::GPSTime11Encoder{};
+    I.rgb12   = detail::laz::RGB12Encoder{};
+    I.prev_channel = 0;
     std::memset(I.by_return, 0, sizeof I.by_return);
     I.src_global_encoding = 0;
     I.src_file_source_id = 0;
@@ -463,42 +541,61 @@ Status LazWriter::create(const char* path, const LasWriter::Options& opt) {
 #endif
 }
 
-Status LazWriter::create_like(const char* path, const Header& source,
-                              WriteMode mode) {
+Status LazWriter::Impl::create_like(LazWriter& w, const char* path, const Header& source,
+                                    WriteMode mode, const VlrInfo* vlrs, uint32_t vlr_count,
+                                    bool vlrs_given) {
+    // En redan öppen fil färdigställs FÖRST, precis som i create(). Annars
+    // hade en avvisad källa nedan lämnat den öppen, och nästa write() hade
+    // hamnat i den gamla filen medan anroparen trodde sig skriva till den nya.
+    if (w.impl_ && w.impl_->open_) {
+        const Status prev = w.close();
+        if (prev != Status::Ok)
+            return prev;
+    }
+
     LasWriter::Options o;
     o.x_scale = source.x_scale;  o.y_scale = source.y_scale;  o.z_scale = source.z_scale;
     o.x_offset = source.x_offset; o.y_offset = source.y_offset; o.z_offset = source.z_offset;
     o.auto_offset = false;
 
+    // FULL skriver posterna oförändrade, och då måste vi kunna KODA källans
+    // format. Kontrollerna är desamma som LasWriters, ur samma funktion. I LITE
+    // rörs varken källans format eller VLR-listan.
+    detail::FullSource fs;
     if (mode == WriteMode::Full) {
-        // FULL skriver posterna oförändrade. Då måste vi kunna KODA källans
-        // format. Punktformat 0-3, 6 och 7 har vi kodare för; 4 och 5 kräver
-        // Wavepacket13 och 8-10 kräver Byte14 eller NIR, och inget av det finns
-        // — varken som kodare eller avkodare. Att tyst falla tillbaka på 6 vore
-        // att tappa fält bakom ett läge som lovar motsatsen.
-        if (!detail::writer_supported_format(source.point_format)) {
-            if (impl_) impl_->last_error =
-                "FULL supports source point format 0-3, 6 and 7";
-            return Status::UnsupportedPointFormat;
-        }
-        // Extra bytes kräver en Byte-codec, som inte finns. Samma resonemang.
-        if (source.point_record_length != detail::las_record_len(source.point_format)) {
-            if (impl_) impl_->last_error = "FULL does not support extra bytes";
-            return Status::UnsupportedPointFormat;
+        std::string text;
+        const Status st = detail::plan_full_source(source, vlrs, vlr_count, vlrs_given,
+                                                   fs, text);
+        if (st != Status::Ok) {
+            if (w.impl_) w.impl_->last_error = text;
+            return st;
         }
     }
 
     // create() nollställer allt och avvisar FULL utan källa, så läget sätts
     // EFTER den — här finns källan.
-    const Status st = create(path, o);
-    if (st == Status::Ok && impl_ && mode == WriteMode::Full) {
-        impl_->opt.mode = WriteMode::Full;
-        impl_->format   = source.point_format;
-        impl_->rec_len  = source.point_record_length;
-        impl_->src_global_encoding = source.global_encoding;
-        impl_->src_file_source_id  = source.file_source_id;
+    const Status st = w.create(path, o);
+    if (st == Status::Ok && w.impl_ && mode == WriteMode::Full) {
+        Impl& I = *w.impl_;
+        I.opt.mode    = WriteMode::Full;
+        I.format      = fs.format;
+        I.rec_len     = fs.record_length;
+        I.base_len    = fs.base_length;
+        I.extra_bytes = fs.extra_bytes;
+        I.extra_vlr   = std::move(fs.extra_bytes_vlr);
+        I.src_global_encoding = source.global_encoding;
+        I.src_file_source_id  = source.file_source_id;
     }
     return st;
+}
+
+Status LazWriter::create_like(const char* path, const Header& source, WriteMode mode) {
+    return Impl::create_like(*this, path, source, mode, nullptr, 0, false);
+}
+
+Status LazWriter::create_like(const char* path, const Header& source, WriteMode mode,
+                              const VlrInfo* vlrs, uint32_t vlr_count) {
+    return Impl::create_like(*this, path, source, mode, vlrs, vlr_count, true);
 }
 
 // Skriver posterna ur en vy.

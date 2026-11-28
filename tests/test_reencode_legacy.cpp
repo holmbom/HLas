@@ -17,6 +17,7 @@
 
 #include "HLas.h"
 #include "test_data.h"
+#include "test_laz_helpers.h"
 
 #ifdef HLAS_HAVE_LAZ
 #include "laz/arithmetic.h"
@@ -29,7 +30,6 @@
 #include "laz/gpstime11_encoder.h"
 #include "laz/rgb12.h"
 #include "laz/rgb12_encoder.h"
-#include "../src/write/point_encode.h"
 #endif
 
 #include <cstdio>
@@ -43,15 +43,7 @@
 namespace {
 
 using namespace HLas::detail::laz;
-
-// Läser ett fält ur bufferten med gränskontroll. Filen kommer utifrån, och en
-// trunkerad eller elak fil ska ge ett testfel och inte odefinierat beteende.
-template <typename T>
-bool get_at(const std::vector<uint8_t>& b, uint64_t off, T& out) {
-    if (off > b.size() || b.size() - off < sizeof(T)) return false;
-    std::memcpy(&out, b.data() + off, sizeof(T));
-    return true;
-}
+using testdata::get_at;
 
 struct Chunk { uint64_t offset; uint64_t byte_size; uint32_t points; };
 
@@ -229,16 +221,9 @@ LoadResult parse(LegacyFile& f, const char*& why) {
 }
 
 LoadResult load(const char* path, LegacyFile& f, const char*& why) {
-    std::FILE* fp = std::fopen(path, "rb");
-    if (!fp) { why = "filen finns inte"; return LoadResult::Skip; }
-    std::fseek(fp, 0, SEEK_END);
-    const long long len = std::ftell(fp);
-    std::fseek(fp, 0, SEEK_SET);
-    if (len <= 0) { std::fclose(fp); why = "tom fil"; return LoadResult::Error; }
-    f.bytes.resize(static_cast<size_t>(len));
-    const size_t got = std::fread(f.bytes.data(), 1, f.bytes.size(), fp);
-    std::fclose(fp);
-    if (got != f.bytes.size()) { why = "kort läsning"; return LoadResult::Error; }
+    if (!testdata::exists(path)) { why = "filen finns inte"; return LoadResult::Skip; }
+    if (!testdata::read_file(path, f.bytes)) { why = "kort läsning"; return LoadResult::Error; }
+    if (f.bytes.empty()) { why = "tom fil"; return LoadResult::Error; }
     return parse(f, why);
 }
 

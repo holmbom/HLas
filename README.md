@@ -14,9 +14,9 @@ optional `.hlz` cache, such a query on a 140 M-point file takes 0.2–9 ms.
 
 - **LAS 1.1–1.4**, point formats 0–10, through one format-aware `PointView`:
   every field the file carries, nothing converted or thrown away.
-- **LAZ** decoding and encoding written from scratch for point formats 0–3, 6
-  and 7. Re-encoding files written by third-party tools gives back exactly the
-  bytes on disk.
+- **LAZ** decoding and encoding written from scratch for point formats 0–3, 6,
+  7 and 8, including extra bytes in the newer formats. Re-encoding files written
+  by third-party tools gives back exactly the bytes on disk.
 - **COPC:** partial reads by region or polygon, streamed node by node, with
   separate knobs for threads and for connections to the server.
 - **Queries:** XYZ in batches, classification filters, polygon clipping,
@@ -25,9 +25,11 @@ optional `.hlz` cache, such a query on a 140 M-point file takes 0.2–9 ms.
   doubles as a spatial index. Level of detail per class that gives the same
   points zoomed in and out.
 - **Writing a selection** as LAS or LAZ: `Lite` (XYZ + class) or `Full` (the
-  source records unchanged).
+  source records unchanged, extra bytes and their descriptor VLR included when
+  the writer is given the source's VLRs).
 - **Errors are never silent:** a `Status` from `open()`, and `last_error()` after
-  every call.
+  every call. Over HTTP, `CopcReader::last_http_status()` and `last_net_error()`
+  say whether to stop, skip the file or retry.
 
 ## Reading a file
 

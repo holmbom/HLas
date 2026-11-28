@@ -1,5 +1,6 @@
 #include "HLas.h"
 #include "point_encode.h"
+#include "full_source.h"
 #include "path_utf8.h"
 #include <cmath>
 #include <cstdio>
@@ -12,6 +13,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace HLas {
@@ -66,10 +68,19 @@ struct LasWriter::Impl {
     double      max_x = 0, max_y = 0, max_z = 0;
     std::string last_error;
     std::vector<uint8_t> buf;
+    // Källans Extra Bytes-VLR i FULL, färdig att skriva direkt efter headern:
+    // 54 byte huvud plus data. Tom när filen inte har någon VLR.
+    std::vector<uint8_t> extra_vlr;
     bool        failed = false;   // efter en trasig skrivning är filen inte att lita på
 
     bool write_header(bool final_pass);
     bool mode_full() const { return opt.mode == WriteMode::Full; }
+
+    // Gemensam väg för båda create_like(). `vlrs_given` skiljer varianten med
+    // VLR-lista från den utan, se plan_full_source().
+    static Status create_like(LasWriter& w, const char* path, const Header& source,
+                              WriteMode mode, const VlrInfo* vlrs, uint32_t vlr_count,
+                              bool vlrs_given);
 };
 
 bool LasWriter::Impl::write_header(bool final_pass) {
@@ -106,8 +117,11 @@ bool LasWriter::Impl::write_header(bool final_pass) {
     h[24] = 1; h[25] = legacy ? 2 : 4;
     std::snprintf(reinterpret_cast<char*>(h + 58), 32, "HLas LasWriter");
     put<uint16_t>(h + 94, hdr_size);
-    put<uint32_t>(h + 96, hdr_size);                       // offset to point data
-    put<uint32_t>(h + 100, 0);                             // inga VLR:er
+    // Punktdatan börjar efter headern och den enda VLR filen kan ha, källans
+    // Extra Bytes-VLR. Utan den ligger punkterna direkt efter headern.
+    const uint32_t vlr_len = static_cast<uint32_t>(extra_vlr.size());
+    put<uint32_t>(h + 96, hdr_size + vlr_len);             // offset to point data
+    put<uint32_t>(h + 100, vlr_len ? 1u : 0u);             // antal VLR:er
     h[104] = format;
     put<uint16_t>(h + 105, rec_len);
 
@@ -161,12 +175,17 @@ bool LasWriter::Impl::write_header(bool final_pass) {
         return false;
     if (std::fwrite(h, 1, hdr_size, f) != hdr_size)
         return false;
+    // VLR:en skrivs om tillsammans med headern. Den ändras inte, men filens
+    // position ska efter create_like() stå där första posten hör hemma.
+    if (vlr_len && std::fwrite(extra_vlr.data(), 1, vlr_len, f) != vlr_len)
+        return false;
 
     // Filen ska vara exakt header + poster. Se truncate_to() för varför den
     // annars kan vara längre. Görs bara i sista passet — dessförinnan skrivs
     // posterna fortfarande.
     if (final_pass) {
         const long long want = static_cast<long long>(hdr_size)
+                             + static_cast<long long>(vlr_len)
                              + static_cast<long long>(count) * rec_len;
         if (!truncate_to(f, want))
             return false;
@@ -239,6 +258,9 @@ Status LasWriter::create(const char* path, const Options& opt) {
     std::memset(impl_->by_return, 0, sizeof impl_->by_return);
     impl_->src_global_encoding = 0;
     impl_->src_file_source_id = 0;
+    // Likaså VLR:en: en LITE-fil efter en FULL-fil med extra byte hade annars
+    // fått källans fältbeskrivning och en offset som pekar förbi den.
+    impl_->extra_vlr.clear();
     if (!impl_->write_header(false)) {
         impl_->last_error = "could not write header";
         std::fclose(impl_->f);
@@ -248,44 +270,58 @@ Status LasWriter::create(const char* path, const Options& opt) {
     return Status::Ok;
 }
 
-Status LasWriter::create_like(const char* path, const Header& source,
-                              WriteMode mode) {
+Status LasWriter::Impl::create_like(LasWriter& w, const char* path, const Header& source,
+                                    WriteMode mode, const VlrInfo* vlrs, uint32_t vlr_count,
+                                    bool vlrs_given) {
+    // En redan öppen fil stängs FÖRST, precis som i create(). Annars hade en
+    // avvisad källa nedan lämnat den öppen, och nästa write() hade hamnat i
+    // den gamla filen medan anroparen trodde sig skriva till den nya.
+    if (w.impl_ && w.impl_->f) w.close();
+
     Options o;
     o.x_scale = source.x_scale;  o.y_scale = source.y_scale;  o.z_scale = source.z_scale;
     o.x_offset = source.x_offset; o.y_offset = source.y_offset; o.z_offset = source.z_offset;
     o.auto_offset = false;
 
+    // Samma kontroller som LazWriter, ur samma funktion. I LITE rörs varken
+    // källans format eller VLR-listan: posten är alltid 30 byte.
+    detail::FullSource fs;
     if (mode == WriteMode::Full) {
-        // Samma gräns som LazWriter, och av samma skäl: FULL skriver posterna
-        // oförändrade, och en post vi inte kan beskriva i headern kan vi inte
-        // skriva. Att tyst falla tillbaka på format 6 vore att tappa fält bakom
-        // ett läge som lovar motsatsen.
-        if (!detail::writer_supported_format(source.point_format)) {
-            if (impl_) impl_->last_error =
-                "FULL supports source point format 0-3, 6 and 7";
-            return Status::UnsupportedPointFormat;
-        }
-        if (source.point_record_length != detail::las_record_len(source.point_format)) {
-            if (impl_) impl_->last_error = "FULL does not support extra bytes";
-            return Status::UnsupportedPointFormat;
+        std::string text;
+        const Status st = detail::plan_full_source(source, vlrs, vlr_count, vlrs_given,
+                                                   fs, text);
+        if (st != Status::Ok) {
+            if (w.impl_) w.impl_->last_error = text;
+            return st;
         }
     }
 
-    const Status st = create(path, o);
-    if (st == Status::Ok && impl_ && mode == WriteMode::Full) {
-        impl_->opt.mode = WriteMode::Full;
-        impl_->format   = source.point_format;
-        impl_->rec_len  = source.point_record_length;
-        impl_->src_global_encoding = source.global_encoding;
-        impl_->src_file_source_id  = source.file_source_id;
+    const Status st = w.create(path, o);
+    if (st == Status::Ok && w.impl_ && mode == WriteMode::Full) {
+        Impl& I = *w.impl_;
+        I.opt.mode  = WriteMode::Full;
+        I.format    = fs.format;
+        I.rec_len   = fs.record_length;
+        I.extra_vlr = std::move(fs.extra_bytes_vlr);
+        I.src_global_encoding = source.global_encoding;
+        I.src_file_source_id  = source.file_source_id;
         // Headern skrevs i create() med LITE-formatet. Skriv om den nu när
         // formatet är känt, annars pekar filen på fel postlängd tills close().
-        if (!impl_->write_header(false)) {
-            impl_->failed = true;
+        if (!I.write_header(false)) {
+            I.failed = true;
             return Status::FileOpenFailed;
         }
     }
     return st;
+}
+
+Status LasWriter::create_like(const char* path, const Header& source, WriteMode mode) {
+    return Impl::create_like(*this, path, source, mode, nullptr, 0, false);
+}
+
+Status LasWriter::create_like(const char* path, const Header& source, WriteMode mode,
+                              const VlrInfo* vlrs, uint32_t vlr_count) {
+    return Impl::create_like(*this, path, source, mode, vlrs, vlr_count, true);
 }
 
 // Skriver posterna ur en vy. I FULL går de igenom OFÖRÄNDRADE.

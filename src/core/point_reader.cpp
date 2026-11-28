@@ -15,10 +15,13 @@ ErrorCode PointReader::init(const ParsedHeader& header,
     extra_bytes_ = record_length_ - kMinPointSize[format_];
     class_offset_ = (format_ <= 5) ? 15 : 16;
 
-    // Validate that all point data fits in the file
-    uint64_t data_end = static_cast<uint64_t>(header.offset_to_point_data)
-                      + point_count_ * record_length_;
-    if (data_end > file_size)
+    // Punktdatan måste rymmas i filen. Med division och inte produkt: antalet
+    // kommer ur filen, och `point_count * record_length` kan spilla över
+    // uint64 och då se ut att rymmas — varpå läsningen sker utanför filen.
+    if (header.offset_to_point_data > file_size)
+        return ErrorCode::ReadPastEnd;
+    const uint64_t room = file_size - header.offset_to_point_data;
+    if (record_length_ != 0 && point_count_ > room / record_length_)
         return ErrorCode::ReadPastEnd;
 
     point_data_ = file_buffer + header.offset_to_point_data;

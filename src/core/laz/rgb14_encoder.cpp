@@ -45,10 +45,11 @@ void RGB14Encoder::init_context(uint32_t ctx, const uint16_t* seed) {
     for (auto& m : c.m_rgb_diff) m.init(256);
 }
 
-void RGB14Encoder::start_chunk(const uint8_t* seed_rgb, uint32_t context) {
+void RGB14Encoder::start_chunk(const uint8_t* seed_rgb, uint32_t context, uint16_t version) {
     assert(!in_chunk_);
     if (in_chunk_) { failed_ = true; return; }
 
+    version_ = version;
     enc_.init();
     for (auto& c : contexts_) c.unused = true;
     current_context_ = context & 3u;
@@ -66,23 +67,12 @@ void RGB14Encoder::encode(uint32_t context, const uint8_t* item) {
     assert(in_chunk_);
     if (!in_chunk_ || failed_) { failed_ = true; return; }
 
-    const uint32_t sc = context & 3u;
-    RGB14Context& c = contexts_[sc];
-
-    // SPEGLAR ETT FEL I FORMATET, avsiktligt.
-    //
-    // `last` pekar på FÖREGÅENDE kanals färg, inte på den här kanalens — och
-    // ändras bara om kanalen är oanvänd. Byter man till en kanal som redan
-    // använts fortsätter alltså både prediktionen och tillbakaskrivningen att
-    // gå mot den andra kanalens färg.
-    //
-    // Det är formatets beteende i v3. Att göra det "rätt" här skulle
-    // producera filer som inga andra läsare tolkar likadant.
-    uint16_t* last = contexts_[current_context_].last_item;
-    if (c.unused) {
-        init_context(sc, last);
-        last = c.last_item;
-    }
+    // Kontextbytet, samma som avkodarens — se switch_item_context().
+    uint16_t* last = contexts_[switch_item_context(
+        contexts_, current_context_, context, version_,
+        [this](uint32_t to, uint32_t from) { init_context(to, contexts_[from].last_item); })]
+        .last_item;
+    RGB14Context& c = contexts_[current_context_];
 
     uint16_t now[3];
     std::memcpy(now, item, 6);
@@ -133,9 +123,8 @@ void RGB14Encoder::encode(uint32_t context, const uint8_t* item) {
         }
     }
 
-    // Skrivs tillbaka dit `last` pekar — se kommentaren ovan.
+    // Skrivs tillbaka dit `last` pekar.
     std::memcpy(last, now, 6);
-    current_context_ = sc;
 
     if (enc_.failed())
         failed_ = true;
@@ -154,11 +143,7 @@ void RGB14Encoder::finish_chunk() {
 }
 
 void RGB14Encoder::append_size(std::vector<uint8_t>& out) const {
-    const uint32_t n = (failed_ || !valid_) ? 0u : static_cast<uint32_t>(enc_.size());
-    out.push_back(static_cast<uint8_t>(n));
-    out.push_back(static_cast<uint8_t>(n >> 8));
-    out.push_back(static_cast<uint8_t>(n >> 16));
-    out.push_back(static_cast<uint8_t>(n >> 24));
+    put_u32_le(out, (failed_ || !valid_) ? 0u : static_cast<uint32_t>(enc_.size()));
 }
 
 void RGB14Encoder::append_data(std::vector<uint8_t>& out) const {

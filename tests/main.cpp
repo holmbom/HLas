@@ -25,6 +25,8 @@ int test_golden10_encode();
 int test_encoder_refusal();
 int test_write_full();
 int test_write_full_legacy();
+int test_write_extra_bytes();
+int test_byte14_files();
 int test_reencode_legacy();
 int test_las_writer();
 int test_laz_encoder();
@@ -52,6 +54,8 @@ int main() {
     fails += test_encoder_refusal();
     fails += test_write_full();
     fails += test_write_full_legacy();
+    fails += test_write_extra_bytes();
+    fails += test_byte14_files();
     fails += test_reencode_legacy();
     fails += test_las_writer();
     fails += test_laz_encoder();

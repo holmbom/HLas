@@ -45,17 +45,17 @@ Ett snabbt C++20-bibliotek utan beroenden för att läsa punktmoln i LAS och LAZ
 - Format 5 — format 3 + vågformspaket (63 byte)
 - Format 6–10 — LAS 1.4-formaten (30+ byte, utökade returnummer, scannerkanal)
 
-Format 4, 5, 9 och 10 bär vågformspaket, och format 8 och 10 bär NIR.
+Format 8 (RGB och NIR) läses och skrivs fullt ut. Format 4, 5, 9 och 10 bär vågformspaket.
 Okomprimerade filer i de formaten går att läsa; **komprimerade** gör det inte —
-codecarna `Wavepacket13`/`Wavepacket14` finns inte här, och inte heller någon
-referensimplementation att verifiera dem mot. Sådana filer avvisas med
+codecarna `Wavepacket13`/`Wavepacket14` finns inte här ännu. Sådana filer avvisas med
 `Status::LazNotSupported` i stället för att läsas fel i tysthet.
 
 ### LAZ-komprimering
 - Egen LAZ-**avkodning och -kodning** — inga externa beroenden
 - **Chunked** (LAS 1.2, format 0–3): Point10, GPSTime11, RGB12 — läsning och skrivning
-- **LayerChunked** (LAS 1.4, format 6–7): Point14, RGB14 — läsning och skrivning
-- RGBNIR14 och Byte14 avkodas; Pointwise (en enda chunk) avkodas
+- **LayerChunked** (LAS 1.4, format 6–8): Point14, RGB14, RGBNIR14 och Byte14
+  (extra byte) — läsning och skrivning
+- Pointwise (en enda chunk) avkodas
 - Aritmetisk kodare (LAZ-kompatibel)
 
 Verifierad byte för byte mot filer skrivna av tredje part: varje chunk i en
@@ -279,6 +279,17 @@ if (w.close() != HLas::Status::Ok) { /* filen är ofullständig; kasta den */ }
 källan. **`close()` måste anropas och dess svar kontrolleras** — den skriver
 chunk-tabellen och den slutgiltiga headern.
 
+Bär källan **extra byte** — skannerns egna attribut efter formatets fält — följer
+de med när skrivaren får källans VLR:er. Fältbeskrivningen (Extra Bytes-VLR:en)
+förs då över till utdatafilen. Gäller punktformat 6, 7 och 8:
+
+```cpp
+std::vector<HLas::VlrInfo> vlrs;
+for (uint32_t i = 0; i < reader.vlr_count(); ++i) vlrs.push_back(reader.vlr(i));
+w.create_like("out.laz", reader.header(), HLas::WriteMode::Full,
+              vlrs.data(), uint32_t(vlrs.size()));
+```
+
 ### Nätverksinställningar
 
 Biblioteket kan inte veta hur nätet ser ut där det körs. Ange det du vet innan
@@ -313,6 +324,10 @@ if (c.open_url(url, user, pass) != HLas::Status::Ok) {
                c.last_net_error() != HLas::NetError::None) {
         // överlast, tillfälligt fel, uppkoppling, tidsgräns eller TLS:
         // vänta och försök igen, gärna med färre uppkopplingar
+    } else {
+        // allt annat — till exempel en server som inte stödjer range
+        // requests (kod 200) — är ett fel i filen eller servern: logga
+        // c.last_error() och hoppa över filen
     }
 }
 ```

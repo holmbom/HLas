@@ -13,6 +13,7 @@ add_executable(HLas_tests
     test_point_view.cpp
     test_las_writer.cpp
     test_laz_encoder.cpp
+    test_byte14.cpp
     test_golden.cpp
     test_golden10.cpp
     test_reencode_legacy.cpp

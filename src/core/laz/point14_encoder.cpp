@@ -30,13 +30,6 @@ void to_item(const Point14Fields& f, uint8_t* out) {
 inline int64_t d2i(double v) { int64_t r; std::memcpy(&r, &v, 8); return r; }
 inline uint64_t d2u(double v) { uint64_t r; std::memcpy(&r, &v, 8); return r; }
 
-void put_u32(std::vector<uint8_t>& out, uint32_t v) {
-    out.push_back(static_cast<uint8_t>(v));
-    out.push_back(static_cast<uint8_t>(v >> 8));
-    out.push_back(static_cast<uint8_t>(v >> 16));
-    out.push_back(static_cast<uint8_t>(v >> 24));
-}
-
 } // namespace
 
 // Spegel av Point14Decoder::init_context. Samma modeller, samma bredder, samma
@@ -562,7 +555,7 @@ void Point14Encoder::append_sizes(std::vector<uint8_t>& out) const {
     // värre än ingen: anroparen kan inte skilja den från en giltig.
     if (failed_) return;
     for (uint32_t n : sizes_)
-        put_u32(out, n);
+        put_u32_le(out, n);
 }
 
 void Point14Encoder::append_data(std::vector<uint8_t>& out) const {

@@ -75,20 +75,28 @@ inline SourceFailure transfer_failure(CURLcode rc, long response_code) {
     SourceFailure f;
     if (rc == CURLE_OK || rc == CURLE_HTTP_RETURNED_ERROR) {
         if (response_code > 0) {
+            // Tre besked: servern vägrade (4xx, 5xx), servern skickade hela
+            // filen i stället för intervallet (200), eller servern svarade
+            // något annat än det begärda — en omdirigering utan mål, 204, 304.
             char buf[96];
             if (response_code >= 400)
                 std::snprintf(buf, sizeof buf, "server returned HTTP %ld",
                               response_code);
+            else if (response_code == 200)
+                std::snprintf(buf, sizeof buf,
+                              "server ignored Range (HTTP 200, expected 206)");
             else
                 std::snprintf(buf, sizeof buf,
-                              "server ignored Range (HTTP %ld, expected 206)",
+                              "unexpected HTTP status %ld (expected 206)",
                               response_code);
             f.http_status = response_code;
             f.message = buf;
             return f;
         }
+        // Ingen kod alls. Med rc == CURLE_OK har HTTP-lagret ingen feltext att
+        // ge — dess text för "inget fel" vore vilseledande i en fellogg.
         f.net_error = static_cast<uint8_t>(NetError::Other);
-        f.message = curl_easy_strerror(rc);
+        f.message = (rc == CURLE_OK) ? "no HTTP response" : curl_easy_strerror(rc);
         return f;
     }
     f.net_error = static_cast<uint8_t>(net_error_for(rc));

@@ -31,6 +31,9 @@ if(HLAS_ENABLE_LAZ)
         laz/rgb14.cpp
         laz/rgb14_encoder.cpp
         laz/byte14.cpp
+        laz/byte14_encoder.cpp
+        laz/nir14.cpp
+        laz/nir14_encoder.cpp
     )
     # PUBLIC: dem/ och manager/ måste se samma flagga, annars skiljer sig
     # PointSource-layouten mellan översättningsenheter.

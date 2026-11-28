@@ -14,7 +14,7 @@ namespace HLas::detail {
 // TVÅ filversioner, och valet följer punktformatet:
 //
 //   punktformat 0-3   LAS 1.2, header 227 byte, compressor 2 (Chunked)
-//   punktformat 6-7   LAS 1.4, header 375 byte, compressor 3 (LayerChunked)
+//   punktformat 6-8   LAS 1.4, header 375 byte, compressor 3 (LayerChunked)
 //
 // Det är inte en godtycklig uppdelning. Punktformat 6 och uppåt FINNS inte i
 // LAS 1.2, och de äldre formaten har ingen anledning att skrivas i 1.4 — 1.2
@@ -22,6 +22,7 @@ namespace HLas::detail {
 // filversionen är inte punktdata.
 //
 //   0     LAS-header, 227 eller 375 byte
+//   ...   källans Extra Bytes-VLR, bara i FULL med extra byte
 //   ...   VLR-header 54 byte + LAZ-payload 34 + 6 per item
 //   ...   int64 chunk-tabellens position
 //   ...   första chunken
@@ -40,28 +41,38 @@ inline constexpr uint16_t laz_compressor(uint8_t format) {
 }
 
 // Antal items i LAZ-VLR:n. Varje item är en egen codec, och de kodas efter
-// varandra per punkt i den ordning de står här.
-inline constexpr uint16_t laz_num_items(uint8_t format) {
+// varandra per punkt i den ordning de står här. Extra byte i punktformat 6-8
+// är ett eget item (Byte14), sist.
+inline constexpr uint16_t laz_num_items(uint8_t format, uint16_t extra_bytes = 0) {
+    uint16_t n = 1;
     switch (format) {
-        case 0:  return 1;   // Point10
-        case 1:  return 2;   // Point10 + GPSTime11
-        case 2:  return 2;   // Point10 + RGB12
-        case 3:  return 3;   // Point10 + GPSTime11 + RGB12
-        case 7:  return 2;   // Point14 + RGB14
-        default: return 1;   // format 6: Point14
+        case 0:  n = 1; break;   // Point10
+        case 1:  n = 2; break;   // Point10 + GPSTime11
+        case 2:  n = 2; break;   // Point10 + RGB12
+        case 3:  n = 3; break;   // Point10 + GPSTime11 + RGB12
+        case 7:  n = 2; break;   // Point14 + RGB14
+        case 8:  n = 2; break;   // Point14 + RGBNIR14
+        default: n = 1; break;   // format 6: Point14
     }
+    if (extra_bytes && !legacy_point_format(format)) ++n;   // + Byte14
+    return n;
 }
 
 // LAZ-payloaden är 34 fasta byte plus 6 per item, så layouten flyttar sig med
 // formatet. En header som pekar fel förbi VLR:n ger en fil ingen läser.
-inline constexpr uint16_t laz_vlr_payload(uint8_t format) {
-    return static_cast<uint16_t>(34 + 6 * laz_num_items(format));
+inline constexpr uint16_t laz_vlr_payload(uint8_t format, uint16_t extra_bytes = 0) {
+    return static_cast<uint16_t>(34 + 6 * laz_num_items(format, extra_bytes));
 }
-inline constexpr uint32_t laz_point_data_offset(uint8_t format) {
-    return las_header_size(format) + kLazVlrHeaderSize + laz_vlr_payload(format);
+// `extra_vlr_len` är hela Extra Bytes-VLR:ens längd, huvud inräknat; den ligger
+// mellan headern och LAZ-VLR:n.
+inline constexpr uint32_t laz_point_data_offset(uint8_t format, uint16_t extra_bytes = 0,
+                                                uint32_t extra_vlr_len = 0) {
+    return las_header_size(format) + extra_vlr_len + kLazVlrHeaderSize
+         + laz_vlr_payload(format, extra_bytes);
 }
-inline constexpr uint32_t laz_first_chunk_offset(uint8_t format) {
-    return laz_point_data_offset(format) + 8;
+inline constexpr uint32_t laz_first_chunk_offset(uint8_t format, uint16_t extra_bytes = 0,
+                                                 uint32_t extra_vlr_len = 0) {
+    return laz_point_data_offset(format, extra_bytes, extra_vlr_len) + 8;
 }
 
 // Punkter per chunk. Samma storlek som LAZ-filer normalt har. Fast storlek betyder att
@@ -71,17 +82,13 @@ inline constexpr uint32_t kLazChunkSize = 50000;
 template <typename T>
 inline void laz_put(uint8_t* p, T v) { std::memcpy(p, &v, sizeof(T)); }
 
-// LAZ-VLR:n: 54 byte huvud + payload.
-inline void build_laz_vlr(uint8_t* out, uint8_t format) {
-    const uint16_t payload = laz_vlr_payload(format);
+// LAZ-VLR:n: 54 byte huvud + payload. `extra_bytes` är antalet extra byte per
+// post; för punktformat 6-8 blir de ett Byte14-item sist i listan.
+inline void build_laz_vlr(uint8_t* out, uint8_t format, uint16_t extra_bytes = 0) {
+    const uint16_t payload = laz_vlr_payload(format, extra_bytes);
     std::memset(out, 0, kLazVlrHeaderSize + payload);
 
-    // VLR-huvud
-    laz_put<uint16_t>(out + 0, 0);                       // reserved
-    std::memcpy(out + 2, "laszip encoded", 14);          // user_id[16]
-    laz_put<uint16_t>(out + 18, 22204);                  // record_id
-    laz_put<uint16_t>(out + 20, payload);                // record_length_after_header
-    std::snprintf(reinterpret_cast<char*>(out + 22), 32, "HLas LazWriter");
+    build_vlr_header(out, "laszip encoded", 22204, payload, "HLas LazWriter");
 
     // Payload
     const bool legacy = legacy_point_format(format);
@@ -98,7 +105,7 @@ inline void build_laz_vlr(uint8_t* out, uint8_t format) {
     laz_put<uint32_t>(p + 12, kLazChunkSize);
     laz_put<int64_t>( p + 16, -1);       // number of special EVLRs
     laz_put<int64_t>( p + 24, -1);       // offset to special EVLRs
-    laz_put<uint16_t>(p + 32, laz_num_items(format));
+    laz_put<uint16_t>(p + 32, laz_num_items(format, extra_bytes));
 
     // Item-listan, i kodningsordning.
     uint8_t* it = p + 34;
@@ -116,14 +123,16 @@ inline void build_laz_vlr(uint8_t* out, uint8_t format) {
     } else {
         add_item(10, 30, 3);                                 // Point14
         if (format == 7) add_item(11, 6, 3);                 // RGB14
+        if (format == 8) add_item(12, 8, 3);                 // RGBNIR14
+        if (extra_bytes) add_item(14, extra_bytes, 3);       // Byte14
     }
 }
 
 // LAS-headern för en komprimerad fil.
 //
-// Skillnaderna mot LasWriter är tre: offset_to_point_data pekar förbi VLR:n,
-// num_vlrs är 1, och punktformatet har den höga biten satt — det är den biten
-// som gör filen till LAZ.
+// Skillnaderna mot LasWriter är tre: offset_to_point_data pekar förbi
+// LAZ-VLR:n, num_vlrs räknar med den, och punktformatet har den höga biten
+// satt — det är den biten som gör filen till LAZ.
 struct LazHeaderInfo {
     QuantOptions q{};
     uint8_t  format = kWritePointFormat;
@@ -138,6 +147,10 @@ struct LazHeaderInfo {
     // alltså är den punktdata i allt utom namnet.
     uint16_t global_encoding = 0;
     uint16_t file_source_id = 0;
+    // Extra byte per post (FULL, punktformat 6-8), och längden på källans
+    // Extra Bytes-VLR, huvud inräknat. 0 = ingen sådan VLR i filen.
+    uint16_t extra_bytes = 0;
+    uint32_t extra_vlr_len = 0;
 };
 
 inline void build_laz_header(const LazHeaderInfo& h, uint8_t* out) {
@@ -165,10 +178,14 @@ inline void build_laz_header(const LazHeaderInfo& h, uint8_t* out) {
     std::snprintf(reinterpret_cast<char*>(out + 58), 32, "HLas LazWriter");
 
     laz_put<uint16_t>(out + 94, hdr_size);
-    laz_put<uint32_t>(out + 96, laz_point_data_offset(h.format));
-    laz_put<uint32_t>(out + 100, 1);                           // en VLR
+    laz_put<uint32_t>(out + 96, laz_point_data_offset(h.format, h.extra_bytes,
+                                                      h.extra_vlr_len));
+    laz_put<uint32_t>(out + 100, h.extra_vlr_len ? 2u : 1u);   // LAZ-VLR, ev. Extra Bytes
     out[104] = static_cast<uint8_t>(h.format | 0x80);          // LAZ-biten
-    laz_put<uint16_t>(out + 105, las_record_len(h.format));
+    // Hela postens längd. Formatets baslängd ensam hade fått läsaren att dela
+    // upp den uppackade bufferten i fel poster.
+    laz_put<uint16_t>(out + 105, static_cast<uint16_t>(las_record_len(h.format)
+                                                       + h.extra_bytes));
 
     laz_put<double>(out + 131, h.q.x_scale);
     laz_put<double>(out + 139, h.q.y_scale);

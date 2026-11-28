@@ -297,10 +297,10 @@ int test_net_settings() {
 
             const auto g = transfer_failure(CURLE_OK, 302);
             CHECK(g.http_status == 302);
-            CHECK(g.message == "server ignored Range (HTTP 302, expected 206)");
+            CHECK(g.message == "unexpected HTTP status 302 (expected 206)");
 
             CHECK(transfer_failure(CURLE_OK, 399).message ==
-                  "server ignored Range (HTTP 399, expected 206)");
+                  "unexpected HTTP status 399 (expected 206)");
             CHECK(transfer_failure(CURLE_OK, 400).message == "server returned HTTP 400");
         }
         // Ett fel mitt i kroppen: koden hade redan hunnit bli 206, och den får

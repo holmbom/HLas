@@ -8,7 +8,7 @@
 
 namespace HLas::detail::laz {
 
-// RGB14 v3-KODARE, spegel av RGB14Decoder.
+// RGB14-KODARE för itemversion 3 och 4, spegel av RGB14Decoder.
 //
 // Färgen kodas som skillnader mot föregående punkt, byte för byte: en
 // symbolmask säger vilka av de sex halvbyten som ändrats, och bara de kodas.
@@ -23,8 +23,10 @@ namespace HLas::detail::laz {
 class RGB14Encoder {
 public:
     // Seed-posten är de sex RGB-byten ur chunkens första punkt, som skrivs rått
-    // av anroparen. `context` är seed-punktens scannerkanal.
-    void start_chunk(const uint8_t* seed_rgb, uint32_t context);
+    // av anroparen. `context` är seed-punktens scannerkanal och `version`
+    // itemversionen som skrivs i LAZ-VLR:en, 3 eller 4.
+    void start_chunk(const uint8_t* seed_rgb, uint32_t context,
+                     uint16_t version = kItemVersion3);
 
     // `item` är sex byte: R, G, B som uint16 var. `context` är punktens
     // scannerkanal, som Point14-kodaren redan räknat fram.
@@ -48,6 +50,7 @@ private:
 
     RGB14Context      contexts_[4];
     uint32_t          current_context_ = 0;
+    uint16_t          version_ = kItemVersion3;
     ArithmeticEncoder enc_;
 
     // Referensens makeValid(): lagret skrivs bara om någon punkt faktiskt har en

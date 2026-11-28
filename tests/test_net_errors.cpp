@@ -49,6 +49,7 @@
 #ifdef HLAS_HAVE_LAZ
 #include "copc_index.h"
 #include "laz_header.h"
+#include "test_copc_helpers.h"
 #endif
 
 #endif // HLAS_HAVE_NET
@@ -473,11 +474,6 @@ struct SyntheticCopc {
     uint64_t node_at[kNodes] = {};
 };
 
-template <typename T>
-void put_at(std::vector<uint8_t>& b, uint64_t at, T v) {
-    std::memcpy(b.data() + at, &v, sizeof(T));
-}
-
 SyntheticCopc build_synthetic_copc() {
     using namespace HLas::detail;
 
@@ -498,32 +494,19 @@ SyntheticCopc build_synthetic_copc() {
     s.bytes.assign(static_cast<size_t>(kHierAt + kHierLen), 0);
     auto& b = s.bytes;
 
-    // Headern.
-    std::memcpy(b.data(), "LASF", 4);
-    b[24] = 1; b[25] = 4;
-    put_at<uint16_t>(b, 94, static_cast<uint16_t>(kHeader));
-    put_at<uint32_t>(b, 96, static_cast<uint32_t>(kChunkAt));    // punktdatan
-    put_at<uint32_t>(b, 100, 2);                                 // copc + LAZ
-    b[104] = 6 | 0x80;
-    put_at<uint16_t>(b, 105, kRecLen);
-    for (int a = 0; a < 3; ++a) put_at<double>(b, 131 + 8 * a, kScale);
-    put_at<double>(b, 179, 2 * kCubeHalf); put_at<double>(b, 187, 0.0);   // max/min x
-    put_at<double>(b, 195, 2 * kCubeHalf); put_at<double>(b, 203, 0.0);   // max/min y
-    put_at<double>(b, 211, 2 * kCubeHalf); put_at<double>(b, 219, 0.0);   // max/min z
-    put_at<uint64_t>(b, 247, static_cast<uint64_t>(kNodes) * kNodePts);
+    // Headern: utbredningen är kuben.
+    testdata::CopcHeaderFields hf;
+    hf.offset_to_points = static_cast<uint32_t>(kChunkAt);
+    hf.num_vlrs         = 2;                                     // copc + LAZ
+    hf.record_length    = kRecLen;
+    hf.scale            = kScale;
+    hf.max_x = hf.max_y = hf.max_z = 2 * kCubeHalf;
+    hf.point_count      = static_cast<uint64_t>(kNodes) * kNodePts;
+    testdata::put_copc_header(b, hf);
 
-    // copc info-VLR.
-    std::memcpy(b.data() + kInfoAt + 2, "copc", 4);
-    put_at<uint16_t>(b, kInfoAt + 18, testdata::kCopcInfoRecordId);
-    put_at<uint16_t>(b, kInfoAt + 20, testdata::kCopcInfoSize);
-    const uint64_t info = kInfoAt + 54;
-    put_at<double>(b, info + 0,  kCubeMid);
-    put_at<double>(b, info + 8,  kCubeMid);
-    put_at<double>(b, info + 16, kCubeMid);
-    put_at<double>(b, info + 24, kCubeHalf);
-    put_at<double>(b, info + 32, 1.0);                           // spacing
-    put_at<uint64_t>(b, info + 40, kHierAt);
-    put_at<uint64_t>(b, info + 48, kHierLen);
+    // copc info-VLR, spacing 1.
+    testdata::put_copc_info(b, kInfoAt, kCubeMid, kCubeMid, kCubeMid, kCubeHalf, 1.0,
+                            kHierAt, kHierLen);
 
     // LAZ-VLR: samma byggare som skrivaren använder.
     build_laz_vlr(b.data() + kLazAt, 6);
@@ -537,14 +520,10 @@ SyntheticCopc build_synthetic_copc() {
         for (uint64_t k = 0; k < kChunkSize; ++k)
             b[static_cast<size_t>(at + k)] = static_cast<uint8_t>(k * 7 + static_cast<uint64_t>(i));
 
-        const uint64_t e = kHierAt + static_cast<uint64_t>(i) * kCopcEntrySize;
-        put_at<int32_t>(b, e + 0,  keys[i].l);
-        put_at<int32_t>(b, e + 4,  keys[i].x);
-        put_at<int32_t>(b, e + 8,  keys[i].y);
-        put_at<int32_t>(b, e + 12, 0);
-        put_at<uint64_t>(b, e + 16, at);
-        put_at<int32_t>(b, e + 24, static_cast<int32_t>(kChunkSize));
-        put_at<int32_t>(b, e + 28, static_cast<int32_t>(kNodePts));
+        testdata::put_copc_entry(b, kHierAt + static_cast<uint64_t>(i) * kCopcEntrySize,
+                                 keys[i].l, keys[i].x, keys[i].y, 0, at,
+                                 static_cast<int32_t>(kChunkSize),
+                                 static_cast<int32_t>(kNodePts));
     }
     return s;
 }
@@ -821,6 +800,40 @@ int test_net_errors() {
         CHECK(r.node_count() == kNodes);
         CHECK(clean(r));
 
+        // VLR:erna ur headern: copc info och LAZ-VLR:en, i filordning, och
+        // datan är filens egna byte. En källa över nätet har ingen mappad fil
+        // att peka in i, så läsaren måste hålla blocket själv.
+        CHECK(r.vlr_count() == 2);
+        if (r.vlr_count() == 2) {
+            const HLas::VlrInfo v0 = r.vlr(0), v1 = r.vlr(1);
+            CHECK(std::strncmp(v0.user_id, "copc", 16) == 0);
+            CHECK(v0.record_id == 1 && v0.data_size == 160);
+            CHECK(v0.data && std::memcmp(v0.data, body.data() + 375 + 54, 160) == 0);
+            CHECK(std::strncmp(v1.user_id, "laszip encoded", 16) == 0);
+            CHECK(v1.record_id == 22204);
+            CHECK(v1.data && v1.data_size > 0 &&
+                  std::memcmp(v1.data, body.data() + 375 + 54 + 160 + 54,
+                              static_cast<size_t>(v1.data_size)) == 0);
+        }
+        // Utanför listan: en tom VlrInfo, inte en pekare någonstans.
+        CHECK(r.vlr(2).data == nullptr && r.vlr(2).data_size == 0);
+
+        // En flyttad läsare tar VLR:erna med sig, och den flyttade-från har inga.
+        {
+            HLas::CopcReader moved(std::move(r));
+            CHECK(moved.vlr_count() == 2);
+            CHECK(moved.vlr(0).data &&
+                  std::memcmp(moved.vlr(0).data, body.data() + 375 + 54, 160) == 0);
+            CHECK(r.vlr_count() == 0);
+            CHECK(r.vlr(0).data == nullptr);
+            // close() tömmer listan.
+            moved.close();
+            CHECK(moved.vlr_count() == 0);
+            r = std::move(moved);
+        }
+        r.set_network_settings(loopback_settings());
+        CHECK(r.open_url(url.c_str()) == HLas::Status::Ok);
+
         // Och tvärtom: ett fel efter ett lyckat öppnande gör inte läsaren öppen.
         srv.rule_all(404);
         CHECK(r.open_url(url.c_str()) == HLas::Status::FileOpenFailed);
@@ -1004,9 +1017,15 @@ int test_net_errors() {
 
     srv.stop();
 
-    if (fails == 0)
+    if (fails == 0) {
+#ifdef HLAS_HAVE_LAZ
         printf("  OK — koden och klassen följer med från open_url och varje läsning,"
                " också från klonade källor\n");
+#else
+        printf("  OK — koden och klassen följer med från open_url och från källan;"
+               " läsningarna prövas inte utan LAZ\n");
+#endif
+    }
 #endif // HLAS_HAVE_NET
 
     return fails;

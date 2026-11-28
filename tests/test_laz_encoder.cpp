@@ -22,9 +22,14 @@
 #include "laz/integer_compressor.h"
 #include "laz/point14_encoder.h"
 #include "laz/point14.h"
+#include "laz/chunk_layers.h"
+#include "laz/item_context.h"
+#include "laz_reader.h"
+#include "test_laz_helpers.h"
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 #define CHECK(expr) do { if (!(expr)) { printf("  FAIL: %s (line %d)\n", #expr, __LINE__); ++fails; } } while(0)
@@ -351,6 +356,74 @@ constexpr uint8_t kGoldenP14Ctx[] = {
     0xCB, 0x82, 0xDC, 0xC3, 0x35, 0x65, 0xCB, 0xAC, 0x87, 0x66, 0x00, 0x00,
     0x00,
 };
+
+// ---- Extra byte och NIR genom LazReader::decompress_chunk ---------------
+
+struct EbCase {
+    const char* name;
+    uint8_t  format;        // 6, 7 eller 8
+    uint16_t extra;         // antal extra byte
+    uint32_t points;        // per chunk
+    int      chunks;
+    bool     constant;      // de extra byten ändras aldrig
+    uint8_t  seed_channel;  // scannerkanalen för chunkens första punkt
+};
+
+using HLas::detail::las_record_len;
+
+// Punkt `i` i chunk `c`. Kanalen går 0,1,2,0,1,3,2,0 i block om fem punkter,
+// så den byter både till oanvända och TILLBAKA till redan använda kanaler.
+// Av de extra byten är var tredje konstant och var tredje ändras sällan och
+// bara i första chunken, så tomma och fyllda lager blandas i samma chunk och
+// ett lager som var fyllt i förra chunken är tomt i nästa.
+void make_eb_record(const EbCase& k, int c, uint32_t i, Rng& rng, uint8_t* r) {
+    const uint16_t base = las_record_len(k.format);
+    std::memset(r, 0, base + k.extra);
+    set_X(r, static_cast<int32_t>(c * 100000 + i * 13 + rng.below(5)));
+    set_Y(r, static_cast<int32_t>(i * 7));
+    set_Z(r, static_cast<int32_t>(1000 + rng.below(50)));
+    r[OFF_RETURN_INFO]    = 0x11;
+    r[OFF_CLASSIFICATION] = 2;
+    static const uint8_t seq[] = { 0, 1, 2, 0, 1, 3, 2, 0 };
+    set_scanner_channel(r, i == 0 ? k.seed_channel : seq[(i / 5) % 8]);
+    set_gps_time(r, 1000.0 + c + i * 1e-4);
+    if (k.format >= 7) {
+        const uint16_t rgb[3] = { static_cast<uint16_t>(i * 3),
+                                  static_cast<uint16_t>(i * 5 + rng.below(3)),
+                                  static_cast<uint16_t>(40000 + i) };
+        std::memcpy(r + 30, rgb, 6);
+    }
+    if (k.format == 8) {
+        const uint16_t nir = static_cast<uint16_t>(i % 4 == 0 ? 500 : 500 + i * 11);
+        std::memcpy(r + 36, &nir, 2);
+    }
+    uint8_t* eb = r + base;
+    for (uint16_t b = 0; b < k.extra; ++b) {
+        if (k.constant || b % 3 == 1)
+            eb[b] = static_cast<uint8_t>(0x5A + b);
+        else if (b % 3 == 2)
+            eb[b] = static_cast<uint8_t>(c == 0 ? i / 50 : 0x33);   // bara i första chunken
+        else
+            eb[b] = static_cast<uint8_t>(rng.next());
+    }
+}
+
+// En LazReader med itemlistan för punktformatet, så att chunken går genom
+// samma item-dispatch som en fil gör. Alla items får itemversionen `version`.
+bool eb_reader(const EbCase& k, uint16_t version, HLas::detail::LazReader& rd) {
+    using namespace HLas::detail;
+    ParsedHeader h{};
+    h.point_format_id     = k.format;
+    h.point_record_length = static_cast<uint16_t>(las_record_len(k.format) + k.extra);
+    h.point_count         = static_cast<uint64_t>(k.points) * k.chunks;
+    LazVlrData laz{};
+    laz.compressor = LazCompressor::LayerChunked;
+    laz.items.push_back({ LazItemType::Point14, 30, version });
+    if (k.format == 7) laz.items.push_back({ LazItemType::RGB14, 6, version });
+    if (k.format == 8) laz.items.push_back({ LazItemType::RGBNIR14, 8, version });
+    if (k.extra)       laz.items.push_back({ LazItemType::Byte14, k.extra, version });
+    return rd.init_layout(h, laz) == ErrorCode::Ok;
+}
 
 } // namespace
 
@@ -1186,6 +1259,217 @@ int test_laz_encoder() {
                        "%zu byte identiska (referensverifierade)\n",
                        pts.size(), chunk.size());
         }
+    }
+
+    // 20. Extra byte och NIR: rundgång genom LazReader::decompress_chunk, så att
+    //     itemlistan, lagerhuvudets ordning och item-dispatchen prövas — inte
+    //     bara avkodarna var för sig. Samma kodarobjekt återanvänds över alla
+    //     chunkar och måste ge exakt samma byte som färska objekt. Alla fall
+    //     går i itemversion 3 och 4; versionen står i itemlistan läsaren får.
+    //
+    //     Strukturprovet beror inte på vår avkodare: efter Point14:s nio
+    //     längder (och RGB:s, och NIR:s) följer en längd per extra byte,
+    //     summan av längderna är resten av chunken, och en byte som aldrig
+    //     ändras har längd noll.
+    {
+        const EbCase cases[] = {
+            { "18 byte, tre chunkar",          6, 18, 700, 3, false, 0 },
+            { "konstanta byte",                6,  4, 500, 2, true,  0 },
+            { "seed i kanal 2",                6,  3, 400, 1, false, 2 },
+            { "en byte",                       6,  1, 300, 1, false, 0 },
+            { "punktformat 7",                 7,  5, 600, 2, false, 1 },
+            { "punktformat 8 med extra byte",  8,  3, 600, 2, false, 0 },
+            { "punktformat 8 utan extra byte", 8,  0, 500, 1, false, 3 },
+        };
+        int eb_fails = 0;
+        uint64_t eb_points = 0;
+        for (const uint16_t version : { kItemVersion3, kItemVersion4 })
+        for (const EbCase& k : cases) {
+            const uint16_t len = static_cast<uint16_t>(las_record_len(k.format) + k.extra);
+            const bool has_rgb = k.format >= 7, has_nir = k.format == 8;
+            HLas::detail::LazReader rd;
+            if (!eb_reader(k, version, rd)) {
+                printf("  FAIL: extra byte %s v%u: layouten avvisades\n", k.name, version);
+                ++eb_fails; continue;
+            }
+
+            // Återanvänds över alla chunkar i fallet. På heapen: Windows-stacken
+            // är 1 MB.
+            const auto reused = std::make_unique<testdata::LayeredEncoders>();
+            Rng rng(0xEB00ull + k.extra * 31ull + k.format);
+            for (int c = 0; c < k.chunks; ++c) {
+                std::vector<uint8_t> recs(static_cast<size_t>(k.points) * len);
+                for (uint32_t i = 0; i < k.points; ++i)
+                    make_eb_record(k, c, i, rng, recs.data() + static_cast<size_t>(i) * len);
+
+                std::vector<uint8_t> chunk, fresh_chunk;
+                if (!testdata::encode_layered_chunk(recs.data(), k.points, len, k.format,
+                                                    version, chunk, *reused)) {
+                    printf("  FAIL: extra byte %s v%u, chunk %d: kodaren felade\n",
+                           k.name, version, c);
+                    ++eb_fails; break;
+                }
+                if (!testdata::encode_layered_chunk(recs.data(), k.points, len, k.format,
+                                                    version, fresh_chunk) ||
+                    fresh_chunk != chunk) {
+                    printf("  FAIL: extra byte %s, chunk %d: återanvänd kodare gav "
+                           "andra byte än en färsk\n", k.name, c);
+                    ++eb_fails;
+                }
+
+                // Strukturen.
+                const size_t prefix  = static_cast<size_t>(len) + 4;
+                const size_t nlayers = 9 + (has_rgb ? 1 : 0) + (has_nir ? 1 : 0) + k.extra;
+                if (chunk.size() < prefix + 4 * nlayers) {
+                    printf("  FAIL: extra byte %s: chunken saknar lagerhuvud\n", k.name);
+                    ++eb_fails; break;
+                }
+                uint64_t sum = 0;
+                std::vector<uint32_t> eb_len(k.extra);
+                for (size_t l = 0; l < nlayers; ++l) {
+                    uint32_t v = 0;
+                    std::memcpy(&v, chunk.data() + prefix + 4 * l, 4);
+                    sum += v;
+                    if (l >= nlayers - k.extra) eb_len[l - (nlayers - k.extra)] = v;
+                }
+                if (sum != chunk.size() - prefix - 4 * nlayers) {
+                    printf("  FAIL: extra byte %s: lagerlängderna summerar till %llu, "
+                           "resten av chunken är %zu\n", k.name, (unsigned long long)sum,
+                           chunk.size() - prefix - 4 * nlayers);
+                    ++eb_fails;
+                }
+                for (uint16_t b = 0; b < k.extra; ++b) {
+                    const bool never_changes = k.constant || b % 3 == 1 ||
+                                               (b % 3 == 2 && c > 0);
+                    if (never_changes ? eb_len[b] != 0 : eb_len[b] == 0) {
+                        printf("  FAIL: extra byte %s: lager %u har längd %u\n",
+                               k.name, b, eb_len[b]);
+                        ++eb_fails;
+                    }
+                }
+
+                // Avkodningen genom läsarens väg.
+                std::vector<uint8_t> got(recs.size(), 0);
+                uint32_t written = 0;
+                const auto ec = rd.decompress_chunk(chunk.data(), chunk.size(), k.points,
+                                                    got.data(), got.size(), &written);
+                if (ec != HLas::detail::ErrorCode::Ok || written != k.points) {
+                    printf("  FAIL: extra byte %s v%u, chunk %d: decompress_chunk felade\n",
+                           k.name, version, c);
+                    ++eb_fails; break;
+                }
+                if (got != recs) {
+                    size_t d = 0;
+                    while (got[d] == recs[d]) ++d;
+                    printf("  FAIL: extra byte %s v%u, chunk %d: punkt %zu byte %zu avviker\n",
+                           k.name, version, c, d / len, d % len);
+                    ++eb_fails;
+                }
+                eb_points += k.points;
+            }
+        }
+        // Ett Byte14-item utan byte har inga lager och avvisas redan i layouten.
+        {
+            using namespace HLas::detail;
+            ParsedHeader h{};
+            h.point_format_id = 6; h.point_record_length = 30; h.point_count = 1;
+            LazVlrData laz{};
+            laz.compressor = LazCompressor::LayerChunked;
+            laz.items.push_back({ LazItemType::Point14, 30, 3 });
+            laz.items.push_back({ LazItemType::Byte14, 0, 3 });
+            LazReader rd;
+            if (rd.init_layout(h, laz) != ErrorCode::CorruptVlr) {
+                printf("  FAIL: Byte14 med storlek 0 godtogs\n");
+                ++eb_fails;
+            }
+        }
+        fails += eb_fails;
+        if (eb_fails == 0)
+            printf("  extra byte och NIR: %zu fall i version 3 och 4, %llu punkter genom "
+                   "decompress_chunk, rundgång och lagerstruktur rena\n",
+                   sizeof cases / sizeof cases[0], (unsigned long long)eb_points);
+    }
+
+    // 21. Itemversionen i LAZ-VLR:en. De lagerindelade itemen finns i version
+    //     3 och 4 (och 2, som betyder 3); en annan version avvisas med
+    //     LazNotSupported i stället för att avkodas som en av dem — det hade
+    //     gett fel värden utan felkod. Samma sak för de punktvisa itemen, där
+    //     formatet har version 1 och 2 och HLas avkodar 2.
+    {
+        using namespace HLas::detail;
+        int v_fails = 0;
+        auto layered = [](uint16_t p14_version, uint16_t rgb_version) {
+            ParsedHeader h{};
+            h.point_format_id = 7; h.point_record_length = 36; h.point_count = 1;
+            LazVlrData laz{};
+            laz.compressor = LazCompressor::LayerChunked;
+            laz.items.push_back({ LazItemType::Point14, 30, p14_version });
+            laz.items.push_back({ LazItemType::RGB14, 6, rgb_version });
+            LazReader rd;
+            return rd.init_layout(h, laz);
+        };
+        const struct { uint16_t p14, rgb; ErrorCode want; } layered_cases[] = {
+            { 3, 3, ErrorCode::Ok }, { 4, 4, ErrorCode::Ok }, { 2, 2, ErrorCode::Ok },
+            { 4, 3, ErrorCode::Ok },
+            { 5, 5, ErrorCode::LazNotSupported }, { 3, 5, ErrorCode::LazNotSupported },
+            { 5, 3, ErrorCode::LazNotSupported }, { 1, 3, ErrorCode::LazNotSupported },
+            { 0, 3, ErrorCode::LazNotSupported },
+        };
+        for (const auto& lc : layered_cases) {
+            if (layered(lc.p14, lc.rgb) != lc.want) {
+                printf("  FAIL: Point14 v%u + RGB14 v%u gav fel svar\n", lc.p14, lc.rgb);
+                ++v_fails;
+            }
+        }
+
+        // Ett okänt item i den lagerindelade itemlistan avvisas också: dess
+        // lager hade lagt allt efter det ur fas.
+        {
+            ParsedHeader h{};
+            h.point_format_id = 9; h.point_record_length = 59; h.point_count = 1;
+            LazVlrData laz{};
+            laz.compressor = LazCompressor::LayerChunked;
+            laz.items.push_back({ LazItemType::Point14, 30, 3 });
+            laz.items.push_back({ LazItemType::Wavepacket14, 29, 3 });
+            LazReader rd;
+            if (rd.init_layout(h, laz) != ErrorCode::LazNotSupported) {
+                printf("  FAIL: Wavepacket14 i itemlistan godtogs\n");
+                ++v_fails;
+            }
+        }
+
+        // De punktvisa itemen prövas genom init(), som läser LAZ-VLR:en ur en
+        // riktig VLR. Itemlistan avvisas innan någon punktdata läses, så
+        // bufferten behöver bara rymma en seed-post.
+        auto pointwise = [](uint16_t p10_version, uint16_t gps_version) {
+            uint8_t vlr_data[34 + 2 * 6] = {};
+            const uint16_t compressor = 1, n_items = 2;
+            std::memcpy(vlr_data + 0, &compressor, 2);
+            std::memcpy(vlr_data + 32, &n_items, 2);
+            const uint16_t items[6] = { 6, 20, p10_version, 7, 8, gps_version };
+            std::memcpy(vlr_data + 34, items, sizeof items);
+            Vlr v{};
+            std::memcpy(v.user_id, "laszip encoded", 15);
+            v.record_id = 22204;
+            v.data = vlr_data;
+            v.data_size = sizeof vlr_data;
+            ParsedHeader h{};
+            h.point_format_id = 1; h.point_record_length = 28; h.point_count = 1;
+            h.offset_to_point_data = 0;
+            std::vector<uint8_t> file(64, 0);
+            LazReader rd;
+            return rd.init(h, file.data(), file.size(), { v });
+        };
+        if (pointwise(5, 2) != ErrorCode::LazNotSupported ||
+            pointwise(2, 5) != ErrorCode::LazNotSupported ||
+            pointwise(0, 2) != ErrorCode::LazNotSupported) {
+            printf("  FAIL: ett punktvist item i okänd version godtogs\n");
+            ++v_fails;
+        }
+        fails += v_fails;
+        if (v_fails == 0)
+            printf("  itemversioner: 3, 4 och 2 godtas för Point14/RGB14, 5, 1 och 0 "
+                   "avvisas; okänd version av Point10/GPSTime11 avvisas\n");
     }
 
     if (fails == 0)

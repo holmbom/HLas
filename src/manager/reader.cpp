@@ -2,6 +2,7 @@
 #include "file_io.h"
 #include "header_parser.h"
 #include "vlr_parser.h"
+#include "vlr_info.h"
 #include "point_source.h"
 #include "geometry.h"
 #include "point_reader.h"
@@ -507,16 +508,8 @@ uint32_t Reader::vlr_count() const {
 }
 
 VlrInfo Reader::vlr(uint32_t index) const {
-    VlrInfo info{};
-    if (!impl_) return info;   // flyttad-från
-    if (index < impl_->vlrs.size()) {
-        const auto& v = impl_->vlrs[index];
-        std::memcpy(info.user_id, v.user_id, 16);
-        info.record_id = v.record_id;
-        info.data = v.data;
-        info.data_size = v.data_size;
-    }
-    return info;
+    if (!impl_) return VlrInfo{};   // flyttad-från
+    return detail::vlr_info_at(impl_->vlrs, index);
 }
 
 const uint8_t* Reader::point_data(uint64_t index) const {

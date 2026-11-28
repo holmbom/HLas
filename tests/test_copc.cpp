@@ -23,6 +23,7 @@
 #include "header_parser.h"
 #include "vlr_parser.h"
 #include "test_data.h"
+#include "test_copc_helpers.h"
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -801,10 +802,6 @@ int test_copc_root_extent() {
         constexpr uint64_t kChunkLen = kRecLen + 4; // seed-post + punktantal
         constexpr uint64_t kInfoAt = 375, kHierAt = 375 + 54 + 160;
 
-        auto put = [](std::vector<uint8_t>& b, uint64_t at, auto v) {
-            std::memcpy(b.data() + at, &v, sizeof(v));
-        };
-
         // Roten och hela nivå 3 i XY (8 × 8, z = 0). Seed-punkten läggs i
         // nodens ruta räknad från UTBREDNINGEN, eller i samma hörn för alla.
         auto build = [&](double ext_y, Seeds seeds, MemSource& m, uint64_t& total) {
@@ -822,38 +819,25 @@ int test_copc_root_extent() {
             total = 0;
             for (const auto& n : ns) total += static_cast<uint64_t>(n.n);
 
-            std::memcpy(b.data(), "LASF", 4);
-            b[24] = 1; b[25] = 4;
-            put(b, 94, uint16_t(375));
-            put(b, 96, uint32_t(kHierAt));
-            put(b, 100, uint32_t(1));
-            b[104] = 6 | 0x80;
-            put(b, 105, kRecLen);
-            for (int a = 0; a < 3; ++a) put(b, 131 + 8 * a, kScale);
-            put(b, 179, 200.0);  put(b, 187, 0.0);     // max_x, min_x
-            put(b, 195, ext_y);  put(b, 203, 0.0);     // max_y, min_y
-            put(b, 211, 10.0);   put(b, 219, 0.0);     // max_z, min_z
-            put(b, 247, total);
+            // Bara copc info-VLR:n, och punktdatan börjar med hierarkin.
+            testdata::CopcHeaderFields hf;
+            hf.offset_to_points = uint32_t(kHierAt);
+            hf.num_vlrs         = 1;
+            hf.record_length    = kRecLen;
+            hf.scale            = kScale;
+            hf.max_x = 200.0; hf.max_y = ext_y; hf.max_z = 10.0;
+            hf.point_count      = total;
+            testdata::put_copc_header(b, hf);
 
-            std::memcpy(b.data() + kInfoAt + 2, "copc", 4);
-            put(b, kInfoAt + 18, uint16_t(kCopcInfoRecordId));
-            put(b, kInfoAt + 20, uint16_t(kCopcInfoSize));
-            const uint64_t info = kInfoAt + 54;
-            put(b, info + 0,  100.0);         // center_x
-            put(b, info + 8,  ext_y / 2.0);   // center_y
-            put(b, info + 16, 5.0);           // center_z
-            put(b, info + 24, 100.0);         // halfsize
-            put(b, info + 32, 1.0);           // spacing
-            put(b, info + 40, kHierAt);
-            put(b, info + 48, hier_size);
+            // Kuben: 200 m med centrum mitt i utbredningen, spacing 1.
+            testdata::put_copc_info(b, kInfoAt, 100.0, ext_y / 2.0, 5.0, 100.0, 1.0,
+                                    kHierAt, hier_size);
 
             for (size_t i = 0; i < ns.size(); ++i) {
                 const Node& n = ns[i];
-                const uint64_t e = kHierAt + i * 32, c = chunks_at + i * kChunkLen;
-                put(b, e + 0, n.l); put(b, e + 4, n.x); put(b, e + 8, n.y); put(b, e + 12, int32_t(0));
-                put(b, e + 16, c);
-                put(b, e + 24, int32_t(kChunkLen));
-                put(b, e + 28, n.n);
+                const uint64_t c = chunks_at + i * kChunkLen;
+                testdata::put_copc_entry(b, kHierAt + i * 32, n.l, n.x, n.y, 0, c,
+                                         int32_t(kChunkLen), n.n);
 
                 const double cells = double(1 << n.l);
                 double sx = 1.0, sy = 1.0;
@@ -861,9 +845,9 @@ int test_copc_root_extent() {
                     sx = (n.x + 0.5) * 200.0 / cells;
                     sy = (n.y + 0.5) * ext_y / cells;
                 }
-                put(b, c + 0, int32_t(std::lround(sx / kScale)));
-                put(b, c + 4, int32_t(std::lround(sy / kScale)));
-                put(b, c + kRecLen, uint32_t(n.n));
+                testdata::put_at(b, c + 0, int32_t(std::lround(sx / kScale)));
+                testdata::put_at(b, c + 4, int32_t(std::lround(sy / kScale)));
+                testdata::put_at(b, c + kRecLen, uint32_t(n.n));
             }
         };
 

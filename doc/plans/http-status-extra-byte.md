@@ -4,9 +4,11 @@ Underlag: [doc/requests/REQ2.md](../requests/REQ2.md). Radnummer gäller trädet
 
 Planen har två delar som inte beror på varandra och kan taggas var för sig.
 
-**Läget:** del 1 görs i 1.1.6. Del 2 väntar — av steg 0 hör då bara 0.1 (a)–(b), 0.2
-och 0.3 till del 1; `vlr_count()`/`vlr()`, `create_like`-överlagringen och
-`byte14_encoder.h` hör till del 2.
+**Läget:** del 1 gjordes i 1.1.6 och del 2 i 1.1.7. Del 2 blev större än planen
+nedan: punktformat 8 läses och skrivs också, RGB, NIR och Byte14 får sin kontext ur
+`item_context()` och inte ur scannerkanalen, och `Point14Decoder` rättades för byte
+tillbaka till en använd kanal. De gyllene vektorerna togs fram med referensen genom ett
+skript utanför repot. Beslut B4 gäller alltså inte längre.
 
 ## 1. Bakgrund och mål
 

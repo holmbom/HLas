@@ -2,6 +2,60 @@
 
 Avklarat arbete. Öppna punkter ligger i [TODO.md](../TODO.md).
 
+## 1.1.7
+
+### FULL bevarar extra byte, och punktformat 8
+
+- `create_like(path, source, WriteMode::Full, vlrs, vlr_count)` i `LasWriter` och
+  `LazWriter` godtar punktformat 6, 7 och 8 med extra byte. Posten skrivs med sin
+  fulla längd, och källans Extra Bytes-VLR (`LASF_Spec`/4) följer med till
+  utdatafilen. Treargumentsvarianten avvisar fortfarande en källa med extra
+  byte, liksom båda gör för punktformat 0–3.
+- `CopcReader::vlr_count()` och `vlr(i)`, samma form som `Reader`.
+- FULL stöder punktformat 8 (RGB + NIR), med och utan extra byte.
+- Nya kodare: `Byte14Encoder` och `Nir14Encoder`. Mot referensimplementationen:
+  31 gyllene chunkar byte-identiska åt båda håll, och två publika filer skrivna
+  av andra verktyg — punktformat 6 med 16 extra byte och punktformat 8 med 3 —
+  kodas om byte-identiskt. Filer skrivna av `LazWriter` i FULL är lästa
+  tillbaka utan avvikelser av två avkodare vi inte skrivit.
+
+### Rättelser i LAZ-läsningen
+
+Alla gav fel värden utan felkod.
+
+- **Extra byte i punktformat 6–10.** `Byte14Decoder` läste en lagerlängd för
+  alla extra byte, där formatet har ett lager och en längd per byte. Med två
+  eller fler extra byte lästes hela posten fel — också koordinaterna.
+- **Punktformat 8.** Färgitemet har två lager, RGB och NIR; läsaren läste ett.
+- **Scannerkanaler som håller i sig.** RGB, NIR och extra byte kodas i en
+  kontext som är kanalen bara vid den punkt där kanalen byts, annars 0. Läsaren
+  och `LazWriter` i FULL använde kanalen rakt av, så en fil där en kanal utom 0
+  höll i sig över två punkter fick fel färg — åt båda håll.
+- **Byte tillbaka till en använd scannerkanal.** `Point14Decoder` räknade
+  returnumret och antalet returer mot föregående punkt i stället för mot
+  kanalens egen senaste, och allt som följde i chunken blev fel. Kodaren var
+  rätt.
+- **Itemversion 4.** Läsaren struntade i itemens version och läste version 4
+  som version 3. De skiljer sig vid byte av scannerkanal, så en version 4-fil
+  med flera kanaler lästes fel. Nu läses version 2, 3 och 4, och kodarna kan
+  både 3 och 4 — nio gyllene chunkar ur referensens version 4-kodare,
+  byte-identiska åt båda håll.
+- **Itemversion 1 i punktformat 0–3** lästes som version 2. Den är en egen
+  kodning och har nu egna avkodare.
+- **Vågformsformaten.** En komprimerad fil i punktformat 9 eller 10 öppnades
+  utan fel och gav fel värden i varje punkt, eftersom det okända itemet hoppades
+  över medan dess lagerlängder stod kvar. Den ger nu `LazNotSupported`, liksom
+  en itemversion som inte finns i formatet.
+
+### Rättelser i skrivarna
+
+- En avvisad `create_like()` lämnade en redan öppen fil öppen, och nästa
+  `write()` hamnade i den. Den öppna filen stängs nu först.
+- En `LazWriter` gick inte att återanvända efter ett kodarfel mitt i en chunk:
+  varje ny fil gav "point encoder failed". Alla kodare börjar nu om i `create()`.
+- `Reader::open()` kastade `std::bad_alloc` på en LAZ-fil vars header påstod
+  ett orimligt punktantal. Den ger nu ett fel.
+
 ## 1.1.6
 
 ### CopcReader säger varför en hämtning misslyckades

@@ -5,6 +5,7 @@
 
 #include "HLas.h"
 #include "test_data.h"
+#include "test_laz_helpers.h"
 #include "laz/arithmetic.h"
 #include "laz/integer_compressor.h"
 #include <algorithm>
@@ -477,17 +478,7 @@ int test_las_writer() {
         CHECK(w.close() == HLas::Status::Ok);
 
         std::vector<uint8_t> raw;
-        {
-            std::FILE* f = testdata::fopen_utf8(zp, "rb");
-            CHECK(f != nullptr);
-            if (f) {
-                std::fseek(f, 0, SEEK_END);
-                raw.resize(static_cast<size_t>(std::ftell(f)));
-                std::fseek(f, 0, SEEK_SET);
-                CHECK(std::fread(raw.data(), 1, raw.size(), f) == raw.size());
-                std::fclose(f);
-            }
-        }
+        CHECK(testdata::read_file(zp, raw));
 
         auto u16 = [&raw](size_t o) { uint16_t v; std::memcpy(&v, raw.data()+o, 2); return v; };
         auto u32 = [&raw](size_t o) { uint32_t v; std::memcpy(&v, raw.data()+o, 4); return v; };
@@ -833,8 +824,11 @@ int test_write_full() {
         CHECK(w.create_like(tmp_path("hlas_bad_full.laz").c_str(), wave,
                             HLas::WriteMode::Full) == HLas::Status::UnsupportedPointFormat);
 
+        // Extra byte utan VLR-lista: fältbeskrivningen kan inte följa med, så
+        // varianten med tre argument avvisar. Varianten med VLR:er prövas i
+        // test_write_extra_bytes.
         HLas::Header extra = ch;
-        extra.point_record_length = 40;          // extra bytes kräver Byte14
+        extra.point_record_length = 40;
         HLas::LazWriter w2;
         CHECK(w2.create_like(tmp_path("hlas_bad_eb.laz").c_str(), extra,
                              HLas::WriteMode::Full) == HLas::Status::UnsupportedPointFormat);
@@ -917,7 +911,7 @@ int test_write_full() {
         testdata::remove_utf8(tmp_path("hlas_nosrc.las"));
     }
 
-    printf("  format 3 och extra bytes avvisas i FULL, FULL kräver create_like,\n"
+    printf("  format 5 och extra byte utan VLR-lista avvisas i FULL, FULL kräver create_like,\n"
            "    och en återanvänd skrivare nollställs\n");
     return fails;
 #endif
@@ -1136,7 +1130,7 @@ int test_write_full_legacy() {
     }
 
     // Punktformat 4 och 5 kräver Wavepacket13 och ska AVVISAS, inte tyst
-    // reduceras. Samma för 8-10.
+    // reduceras. Samma för 9 och 10, som prövas i test_write_extra_bytes.
     {
         HLas::Header h4 = sh;
         h4.point_format = 4;
@@ -1151,5 +1145,723 @@ int test_write_full_legacy() {
 #endif
     }
 
+    return fails;
+}
+
+// FULL med EXTRA BYTE — punktformat 6, 7 och 8.
+//
+// Extra byte är det posten bär utöver formatets baslängd. FULL ska skriva dem
+// oförändrade, och källans Extra Bytes-VLR (LASF_Spec/4) ska följa med så att en
+// läsare kan tolka fälten. I LAZ blir de ett eget item, Byte14, med ett lager
+// per byte; i format 8 ligger färgen och NIR före dem i posten och i chunken.
+//
+// Proven läser både Readers tolkning och filens egna byte: offset till
+// punktdata, antal VLR:er och postlängd måste stämma med varandra, annars läser
+// en annan läsare posterna förskjutna — eller inte alls.
+//
+// Sist körs två filer med extra byte som HLas inte har skrivit. Varje fil
+// har EN chunk, och vi skriver också en chunk för så få punkter, så vår
+// LAZ-chunk ska vara byte-identisk med filens: då gör kodarna samma lagerval
+// som den kodare som skrev originalet, och det prövas inte mot vår egen avkodare.
+namespace {
+
+constexpr uint16_t kEbDescSize = 192;     // en fältbeskrivning i Extra Bytes-VLR:en
+
+using HLas::detail::las_record_len;
+
+// Lägger till en fältbeskrivning: datatyp vid byte 2, namn vid 4, beskrivning
+// vid 160. Resten är noll, vilket betyder "inga flaggor".
+void add_eb_descriptor(std::vector<uint8_t>& out, uint8_t data_type, const char* name) {
+    const size_t at = out.size();
+    out.resize(at + kEbDescSize, 0);
+    out[at + 2] = data_type;
+    std::memcpy(out.data() + at + 4, name, std::strlen(name));
+    std::memcpy(out.data() + at + 160, "provfält", std::strlen("provfält"));
+}
+
+HLas::VlrInfo make_vlr(const char* user_id, uint16_t record_id,
+                       const std::vector<uint8_t>& data) {
+    HLas::VlrInfo v{};
+    std::memcpy(v.user_id, user_id, std::strlen(user_id));
+    v.record_id = record_id;
+    v.data = data.empty() ? nullptr : data.data();
+    v.data_size = data.size();
+    return v;
+}
+
+// Läsarens Extra Bytes-VLR; `data == nullptr` om den saknas.
+HLas::VlrInfo find_eb_vlr(const HLas::Reader& r) {
+    for (uint32_t i = 0; i < r.vlr_count(); ++i) {
+        const HLas::VlrInfo v = r.vlr(i);
+        if (HLas::detail::is_extra_bytes_vlr(v)) return v;
+    }
+    return HLas::VlrInfo{};
+}
+
+#ifdef HLAS_HAVE_LAZ
+std::vector<HLas::VlrInfo> all_vlrs(const HLas::Reader& r) {
+    std::vector<HLas::VlrInfo> out;
+    for (uint32_t i = 0; i < r.vlr_count(); ++i) out.push_back(r.vlr(i));
+    return out;
+}
+#endif
+
+HLas::Header eb_header(uint8_t format, uint16_t rec_len, uint64_t n) {
+    HLas::Header h{};
+    h.version_major = 1;
+    h.version_minor = 4;
+    h.point_format = format;
+    h.point_record_length = rec_len;
+    h.point_count = n;
+    h.x_scale = h.y_scale = h.z_scale = 0.01;
+    h.x_offset = 600000.0;
+    h.y_offset = 6600000.0;
+    h.z_offset = 0.0;
+    h.global_encoding = 1;          // GPS-tiden är standardtid
+    h.file_source_id = 17;
+    return h;
+}
+
+// Poster i punktformat 6-8 med `extra` byte efter baslängden.
+//
+// Scannerkanalen byts var 1000:e punkt och återvänder till kanaler som redan
+// använts — det är där Byte14 och RGB14 har sin egenhet. Med `vary` varierar
+// de extra byten; annars är alla noll, vilket ger tomma Byte14-lager. Med 18
+// extra byte är fälten två float64 och en uint16, med konstanta block i det
+// första och det sista.
+std::vector<uint8_t> make_eb_records(uint8_t format, uint16_t extra, uint64_t n, bool vary) {
+    const uint16_t base = las_record_len(format);
+    const uint16_t len = static_cast<uint16_t>(base + extra);
+    std::vector<uint8_t> recs(static_cast<size_t>(n) * len, 0);
+    static const uint8_t kChannels[] = { 0, 1, 2, 0, 1, 3, 2, 3 };
+    for (uint64_t i = 0; i < n; ++i) {
+        uint8_t* p = recs.data() + static_cast<size_t>(i) * len;
+        const int32_t x = static_cast<int32_t>(100000 + (i * 37) % 200000);
+        const int32_t y = static_cast<int32_t>(200000 + (i * 53) % 150000);
+        const int32_t z = static_cast<int32_t>(5000 + (i % 977) * 3);
+        std::memcpy(p + 0, &x, 4);
+        std::memcpy(p + 4, &y, 4);
+        std::memcpy(p + 8, &z, 4);
+        const uint16_t inten = static_cast<uint16_t>((i * 13) % 4096);
+        std::memcpy(p + 12, &inten, 2);
+        const uint8_t nret = static_cast<uint8_t>(1 + i % 3);
+        const uint8_t ret = static_cast<uint8_t>(1 + (i / 3) % nret);
+        p[14] = static_cast<uint8_t>(ret | (nret << 4));
+        const uint8_t ch = kChannels[(i / 1000) % 8];
+        p[15] = static_cast<uint8_t>((ch << 4) | ((i % 50 == 0) ? 0x40 : 0));
+        p[16] = static_cast<uint8_t>(i % 20);
+        p[17] = static_cast<uint8_t>(i / 5000);
+        const int16_t ang = static_cast<int16_t>(static_cast<int>(i % 300) - 150);
+        std::memcpy(p + 18, &ang, 2);
+        const uint16_t psid = static_cast<uint16_t>(1 + i / 30000);
+        std::memcpy(p + 20, &psid, 2);
+        const double gps = 1.0e5 + static_cast<double>(i) * 1.0e-4;
+        std::memcpy(p + 22, &gps, 8);
+        if (format >= 7) {
+            const uint16_t rgb[3] = { static_cast<uint16_t>((i * 7) & 0xFFFF),
+                                      static_cast<uint16_t>((i / 10) & 0xFFFF),
+                                      static_cast<uint16_t>(0x8000 + (i % 97)) };
+            std::memcpy(p + 30, rgb, 6);
+        }
+        if (format == 8) {
+            const uint16_t nir = static_cast<uint16_t>((i * 11) ^ (i / 400));
+            std::memcpy(p + 36, &nir, 2);
+        }
+        if (!vary || extra == 0) continue;
+        uint8_t* e = p + base;
+        if (extra == 18) {
+            const double a = static_cast<double>(i / 500) * 0.25;
+            const double b = std::sin(static_cast<double>(i) * 0.001) * 100.0;
+            const uint16_t c = static_cast<uint16_t>(i / 3000);
+            std::memcpy(e + 0, &a, 8);
+            std::memcpy(e + 8, &b, 8);
+            std::memcpy(e + 16, &c, 2);
+        } else {
+            for (uint16_t k = 0; k < extra; ++k)
+                e[k] = (k % 2 == 0) ? static_cast<uint8_t>(i * (k + 3u))
+                                    : static_cast<uint8_t>(i / 1500);
+        }
+    }
+    return recs;
+}
+
+HLas::PointView eb_view(const std::vector<uint8_t>& recs, const HLas::Header& h) {
+    return HLas::PointView(recs.data(), h.point_count, h.point_record_length, h.point_format,
+                           h.x_scale, h.y_scale, h.z_scale,
+                           h.x_offset, h.y_offset, h.z_offset);
+}
+
+struct EbCase {
+    const char* name;
+    uint8_t  format;
+    uint16_t extra;
+    uint64_t count;
+    bool     vary;          // extra byten varierar; annars är alla noll
+    uint32_t descriptors;   // beskrivningar i EB-VLR:en; 0 = ingen EB-VLR i listan
+    bool     with_list;     // create_like med VLR-lista
+};
+
+// Skriver ett fall i FULL, som LAS eller LAZ, och prövar filen. Med `keep`
+// ligger filen kvar och sökvägen lämnas i `out_path`.
+int eb_round_trip(const EbCase& c, bool compressed, bool keep, std::string* out_path) {
+    int fails = 0;
+    const uint16_t base = las_record_len(c.format);
+    const uint16_t rec_len = static_cast<uint16_t>(base + c.extra);
+    const HLas::Header src_hdr = eb_header(c.format, rec_len, c.count);
+    const std::vector<uint8_t> recs = make_eb_records(c.format, c.extra, c.count, c.vary);
+    const HLas::PointView src = eb_view(recs, src_hdr);
+    CHECK(src.valid());
+    CHECK(src.extra_bytes() == c.extra);
+
+    // VLR-listan: två som ska ignoreras — en annan user id, och rätt user id
+    // med fel record id — och sist fältbeskrivningen.
+    std::vector<uint8_t> proj(20, 'w');
+    std::vector<uint8_t> cls(16, 3);
+    std::vector<uint8_t> eb_data;
+    if (c.descriptors > 0) add_eb_descriptor(eb_data, c.extra == 18 ? 10 : 3, "alfa");
+    if (c.descriptors > 1) add_eb_descriptor(eb_data, c.extra == 18 ? 10 : 1, "beta");
+    if (c.descriptors > 2) add_eb_descriptor(eb_data, 3, "gamma");
+    std::vector<HLas::VlrInfo> vlrs;
+    vlrs.push_back(make_vlr("LASF_Projection", 2112, proj));
+    vlrs.push_back(make_vlr("LASF_Spec", 3, cls));
+    if (c.descriptors > 0) vlrs.push_back(make_vlr("LASF_Spec", 4, eb_data));
+
+    const bool has_eb = c.descriptors > 0 && c.extra > 0;
+    const uint32_t eb_len = static_cast<uint32_t>(eb_data.size());
+    const uint32_t eb_vlr_len = has_eb ? 54 + eb_len : 0;
+
+    uint16_t items = 1;
+    if (c.format >= 7) ++items;
+    if (c.extra) ++items;
+    const uint32_t payload = 34u + 6u * items;
+    const uint32_t offset = compressed ? 375u + eb_vlr_len + 54u + payload
+                                       : 375u + eb_vlr_len;
+    const uint32_t nvlr = (compressed ? 1u : 0u) + (has_eb ? 1u : 0u);
+
+    char name[64];
+    std::snprintf(name, sizeof name, "hlas_eb_f%u_%u_%llu.%s", c.format, c.extra,
+                  static_cast<unsigned long long>(c.count), compressed ? "laz" : "las");
+    const std::string path = tmp_path(name);
+
+    HLas::Status st;
+    if (compressed) {
+        HLas::LazWriter w;
+        st = c.with_list
+           ? w.create_like(path.c_str(), src_hdr, HLas::WriteMode::Full,
+                           vlrs.data(), static_cast<uint32_t>(vlrs.size()))
+           : w.create_like(path.c_str(), src_hdr, HLas::WriteMode::Full);
+        CHECK(st == HLas::Status::Ok);
+        if (st == HLas::Status::Ok) {
+            CHECK(w.write(src) == HLas::Status::Ok);
+            CHECK(w.close() == HLas::Status::Ok);
+        }
+    } else {
+        HLas::LasWriter w;
+        st = c.with_list
+           ? w.create_like(path.c_str(), src_hdr, HLas::WriteMode::Full,
+                           vlrs.data(), static_cast<uint32_t>(vlrs.size()))
+           : w.create_like(path.c_str(), src_hdr, HLas::WriteMode::Full);
+        CHECK(st == HLas::Status::Ok);
+        if (st == HLas::Status::Ok) {
+            CHECK(w.write(src) == HLas::Status::Ok);
+            CHECK(w.close() == HLas::Status::Ok);
+        }
+    }
+    if (st != HLas::Status::Ok) { testdata::remove_utf8(path); return fails; }
+
+    // --- Filens egna byte ---
+    {
+        std::vector<uint8_t> head;
+        CHECK(read_head(path, head, 2048));
+        if (head.size() == 2048) {
+            CHECK(head[24] == 1 && head[25] == 4);
+            CHECK(le16(head.data() + 94) == 375);
+            CHECK(le32(head.data() + 96) == offset);
+            CHECK(le32(head.data() + 100) == nvlr);
+            CHECK(head[104] == (compressed ? (c.format | 0x80) : c.format));
+            CHECK(le16(head.data() + 105) == rec_len);
+            if (has_eb) {
+                const uint8_t* v = head.data() + 375;
+                CHECK(le16(v + 0) == 0);
+                CHECK(std::memcmp(v + 2, "LASF_Spec\0", 10) == 0);
+                CHECK(le16(v + 18) == 4);
+                CHECK(le16(v + 20) == eb_len);
+                CHECK(std::memcmp(v + 22, "Extra Bytes\0", 12) == 0);
+                CHECK(54 + eb_len <= head.size() - 375 &&
+                      std::memcmp(v + 54, eb_data.data(), eb_len) == 0);
+            }
+            if (compressed) {
+                const uint8_t* z = head.data() + 375 + eb_vlr_len;
+                CHECK(std::memcmp(z + 2, "laszip encoded", 14) == 0);
+                CHECK(le16(z + 18) == 22204);
+                CHECK(le16(z + 20) == payload);
+                const uint8_t* pl = z + 54;
+                CHECK(le16(pl + 0) == 3);                // LayerChunked
+                CHECK(le16(pl + 32) == items);
+                // Itemlistan: Point14, färgen (RGB14 eller RGBNIR14), Byte14 sist.
+                int k = 0;
+                auto item_is = [&](uint16_t type, uint16_t size) {
+                    const uint8_t* it = pl + 34 + 6 * k++;
+                    return le16(it) == type && le16(it + 2) == size && le16(it + 4) == 3;
+                };
+                CHECK(item_is(10, 30));
+                if (c.format == 7) CHECK(item_is(11, 6));
+                if (c.format == 8) CHECK(item_is(12, 8));
+                if (c.extra) CHECK(item_is(14, c.extra));
+            }
+        }
+        if (!compressed) {
+            std::vector<uint8_t> all;
+            CHECK(testdata::read_file(path, all));
+            CHECK(all.size() == offset + c.count * rec_len);
+        }
+    }
+
+    // --- Posterna och VLR:en genom Reader ---
+    HLas::Reader r;
+    CHECK(r.open(path.c_str(), HLas::Cache::Off) == HLas::Status::Ok);
+    if (!r.is_open()) { testdata::remove_utf8(path); return fails; }
+    const auto& rh = r.header();
+    CHECK(rh.point_format == c.format);
+    CHECK(rh.point_record_length == rec_len);
+    CHECK(rh.point_count == c.count);
+    CHECK(rh.num_vlrs == nvlr);
+    const auto back = r.points();
+    CHECK(back.count() == c.count);
+    CHECK(back.extra_bytes() == c.extra);
+    uint64_t bad = 0;
+    for (uint64_t i = 0; i < c.count && i < back.count(); ++i)
+        if (std::memcmp(src.record(i), back.record(i), rec_len) != 0) ++bad;
+    CHECK(bad == 0);
+    const HLas::VlrInfo eb = find_eb_vlr(r);
+    if (has_eb) {
+        CHECK(eb.data != nullptr && eb.data_size == eb_len);
+        if (eb.data && eb.data_size == eb_len)
+            CHECK(std::memcmp(eb.data, eb_data.data(), eb_len) == 0);
+    } else {
+        CHECK(eb.data == nullptr);
+    }
+    printf("  %s %s: %llu punkter, %u byte per post, %u VLR:er, %llu avvikande poster\n",
+           c.name, compressed ? "LAZ" : "LAS", static_cast<unsigned long long>(c.count),
+           rec_len, nvlr, static_cast<unsigned long long>(bad));
+    r.close();
+
+    if (keep && out_path) *out_path = path;
+    else testdata::remove_utf8(path);
+    return fails;
+}
+
+// En fil med extra byte som HLas inte har skrivit: skrivs i FULL som LAS och
+// LAZ med läsarens VLR:er, och läses tillbaka. Att läsningen av källan ger
+// facit prövas i test_byte14.cpp; här prövas skrivarens väg — att posterna
+// kommer tillbaka lika med facit, att Extra Bytes-VLR:en följer med, och att
+// LazWriter skriver filens chunk byte-identiskt.
+int eb_foreign_file(const char* file, uint8_t format, uint64_t count, uint16_t rec_len,
+                    uint64_t record_fnv) {
+    int fails = 0;
+    printf("  %s:\n", file);
+    SKIP_IF_MISSING(file);
+#ifndef HLAS_HAVE_LAZ
+    printf("  SKIP — byggt utan LAZ\n");
+    (void)format; (void)count; (void)rec_len; (void)record_fnv;
+    return fails;
+#else
+    // FNV över alla poster i filordning. Vyn är base + i * stride, så posterna
+    // ligger efter varandra från den första.
+    auto fnv_of = [&](const HLas::PointView& v) -> uint64_t {
+        if (v.count() == 0) return 0;
+        if (v.record(v.count() - 1) !=
+            v.record(0) + static_cast<size_t>(v.count() - 1) * v.record_length()) return 0;
+        return testdata::fnv1a64(v.record(0),
+                                 static_cast<size_t>(v.count()) * v.record_length());
+    };
+
+    HLas::Reader r;
+    CHECK(r.open(file, HLas::Cache::Off) == HLas::Status::Ok);
+    if (!r.is_open()) return fails;
+    const HLas::Header sh = r.header();
+    const auto src = r.points();
+
+    const std::vector<HLas::VlrInfo> vlrs = all_vlrs(r);
+    const HLas::VlrInfo src_eb = find_eb_vlr(r);
+    CHECK(src_eb.data != nullptr && src_eb.data_size > 0);
+
+    const char* base = std::strrchr(file, '/');
+    base = base ? base + 1 : file;
+    for (int compressed = 0; compressed < 2; ++compressed) {
+        const std::string path = tmp_path((std::string("hlas_eb_copy_") + base +
+                                           (compressed ? ".laz" : ".las")).c_str());
+        HLas::Status st;
+        if (compressed) {
+            HLas::LazWriter w;
+            st = w.create_like(path.c_str(), sh, HLas::WriteMode::Full,
+                               vlrs.data(), static_cast<uint32_t>(vlrs.size()));
+            if (st == HLas::Status::Ok) {
+                CHECK(w.write(src) == HLas::Status::Ok);
+                CHECK(w.close() == HLas::Status::Ok);
+            }
+        } else {
+            HLas::LasWriter w;
+            st = w.create_like(path.c_str(), sh, HLas::WriteMode::Full,
+                               vlrs.data(), static_cast<uint32_t>(vlrs.size()));
+            if (st == HLas::Status::Ok) {
+                CHECK(w.write(src) == HLas::Status::Ok);
+                CHECK(w.close() == HLas::Status::Ok);
+            }
+        }
+        CHECK(st == HLas::Status::Ok);
+        if (st != HLas::Status::Ok) { testdata::remove_utf8(path); continue; }
+
+        HLas::Reader b;
+        CHECK(b.open(path.c_str(), HLas::Cache::Off) == HLas::Status::Ok);
+        if (b.is_open()) {
+            CHECK(b.header().point_format == format);
+            CHECK(b.header().point_record_length == rec_len);
+            CHECK(b.header().point_count == count);
+            const auto bv = b.points();
+            const uint64_t h = fnv_of(bv);
+            CHECK(h == record_fnv);
+            const HLas::VlrInfo eb = find_eb_vlr(b);
+            CHECK(eb.data != nullptr && eb.data_size == src_eb.data_size);
+            if (eb.data && src_eb.data && eb.data_size == src_eb.data_size)
+                CHECK(std::memcmp(eb.data, src_eb.data,
+                                  static_cast<size_t>(eb.data_size)) == 0);
+            printf("    FULL %s: FNV %s, EB-VLR %llu byte\n", compressed ? "LAZ" : "LAS",
+                   h == record_fnv ? "lika med facit" : "AVVIKER",
+                   static_cast<unsigned long long>(eb.data_size));
+            b.close();
+        }
+
+        // Filen har EN chunk och vi skriver en för så få punkter. Med samma
+        // poster och samma lagerval ska chunkens byte vara identiska —
+        // seed-post, punktantal, lagerhuvud och varje lager.
+        if (compressed) {
+            std::vector<uint8_t> orig, ours;
+            CHECK(testdata::read_file(file, orig));
+            CHECK(testdata::read_file(path, ours));
+            size_t oa = 0, ol = 0, wa = 0, wl = 0;
+            const bool so = testdata::single_chunk(orig, oa, ol);
+            const bool sw = testdata::single_chunk(ours, wa, wl);
+            CHECK(so && sw);
+            if (so && sw) {
+                CHECK(ol == wl);
+                size_t first = 0;
+                const size_t n = (ol < wl) ? ol : wl;
+                while (first < n && orig[oa + first] == ours[wa + first]) ++first;
+                const bool same = (ol == wl) && first == n;
+                CHECK(same);
+                if (same)
+                    printf("    chunken byte-identisk med filens (%zu byte)\n", ol);
+                else
+                    printf("    chunken avviker: %zu mot %zu byte, första skillnad vid %zu\n",
+                           ol, wl, first);
+            }
+        }
+        testdata::remove_utf8(path);
+    }
+    r.close();
+    return fails;
+#endif
+}
+
+} // namespace
+
+int test_write_extra_bytes() {
+    int fails = 0;
+    printf("test_write_extra_bytes:\n");
+
+    const EbCase cases[] = {
+        // Tre chunkar, kanalbyten med återbyten, tre fältbeskrivningar.
+        { "format 6 + 18",            6, 18, 120000, true,  3, true  },
+        // Alla extra byte noll: varje Byte14-lager har längd 0.
+        { "format 7 + 18 nollor",     7, 18,  60000, false, 3, true  },
+        // Format 8 utan extra byte, via varianten utan VLR-lista.
+        { "format 8",                 8,  0,  30000, true,  0, false },
+        { "format 8 + 3",             8,  3,  60000, true,  2, true  },
+        // Listan saknar LASF_Spec/4: de extra byten skrivs ändå, utan VLR.
+        { "format 8 + 3 utan EB-VLR", 8,  3,  20000, true,  0, true  },
+    };
+
+    std::string chain_las;
+    for (size_t ci = 0; ci < sizeof cases / sizeof cases[0]; ++ci) {
+        for (int compressed = 0; compressed < 2; ++compressed) {
+#ifndef HLAS_HAVE_LAZ
+            if (compressed) continue;
+#endif
+            const bool keep = (ci == 0 && !compressed);
+            fails += eb_round_trip(cases[ci], compressed != 0, keep, &chain_las);
+        }
+    }
+
+    // --- Kedjan: vår LAS-fil, läst, skriven som LAZ med läsarens VLR:er ---
+#ifdef HLAS_HAVE_LAZ
+    if (!chain_las.empty()) {
+        const EbCase& c = cases[0];
+        const std::vector<uint8_t> recs = make_eb_records(c.format, c.extra, c.count, c.vary);
+        const uint16_t rec_len = static_cast<uint16_t>(las_record_len(c.format) + c.extra);
+        const std::string laz = tmp_path("hlas_eb_chain.laz");
+        HLas::Reader r;
+        CHECK(r.open(chain_las.c_str(), HLas::Cache::Off) == HLas::Status::Ok);
+        if (r.is_open()) {
+            const std::vector<HLas::VlrInfo> vlrs = all_vlrs(r);
+            const HLas::VlrInfo eb_src = find_eb_vlr(r);
+            const std::vector<uint8_t> eb_copy(
+                eb_src.data, eb_src.data ? eb_src.data + eb_src.data_size : nullptr);
+            HLas::LazWriter w;
+            CHECK(w.create_like(laz.c_str(), r.header(), HLas::WriteMode::Full,
+                                vlrs.data(), static_cast<uint32_t>(vlrs.size()))
+                  == HLas::Status::Ok);
+            CHECK(w.write(r.points()) == HLas::Status::Ok);
+            CHECK(w.close() == HLas::Status::Ok);
+            r.close();
+
+            HLas::Reader b;
+            CHECK(b.open(laz.c_str(), HLas::Cache::Off) == HLas::Status::Ok);
+            if (b.is_open()) {
+                const auto bv = b.points();
+                CHECK(bv.count() == c.count);
+                CHECK(bv.record_length() == rec_len);
+                uint64_t bad = 0;
+                for (uint64_t i = 0; i < c.count && i < bv.count(); ++i)
+                    if (std::memcmp(recs.data() + static_cast<size_t>(i) * rec_len,
+                                    bv.record(i), rec_len) != 0) ++bad;
+                CHECK(bad == 0);
+                const HLas::VlrInfo eb = find_eb_vlr(b);
+                CHECK(eb.data && eb.data_size == eb_copy.size() &&
+                      std::memcmp(eb.data, eb_copy.data(), eb_copy.size()) == 0);
+                printf("  kedjan LAS -> LAZ: %llu avvikande poster mot originalet\n",
+                       static_cast<unsigned long long>(bad));
+                b.close();
+            }
+        }
+        testdata::remove_utf8(laz);
+    }
+#endif
+    if (!chain_las.empty()) testdata::remove_utf8(chain_las);
+
+    // --- Avvisningar, i båda skrivarna ---
+    //
+    // Avvisningen sker innan filen skapas, så ingen fil får ligga kvar. Den
+    // sker också innan LAZ-stödet frågas, så samma svar gäller i ett bygge utan
+    // LAZ.
+    {
+        std::vector<uint8_t> eb_data;
+        add_eb_descriptor(eb_data, 3, "alfa");
+        const HLas::VlrInfo eb_vlr = make_vlr("LASF_Spec", 4, eb_data);
+        HLas::VlrInfo eb_null = eb_vlr;
+        eb_null.data = nullptr;
+        std::vector<uint8_t> huge(70000, 0);
+        const HLas::VlrInfo eb_huge = make_vlr("LASF_Spec", 4, huge);
+
+        struct Reject {
+            const char* what;
+            HLas::Header h;
+            const HLas::VlrInfo* vlrs;
+            uint32_t n;
+            bool five;              // varianten med VLR-lista
+            HLas::Status st;
+            const char* text;
+        };
+        const char* kNeedsList =
+            "FULL with extra bytes requires create_like() with the source VLRs";
+        const char* kOnly678 = "FULL supports extra bytes only for point format 6, 7 and 8";
+        const char* kFormats = "FULL supports source point format 0-3, 6, 7 and 8";
+        const Reject rejects[] = {
+            { "format 6 + 18 utan lista", eb_header(6, 48, 10), nullptr, 0, false,
+              HLas::Status::UnsupportedPointFormat, kNeedsList },
+            { "format 8 + 3 utan lista",  eb_header(8, 41, 10), nullptr, 0, false,
+              HLas::Status::UnsupportedPointFormat, kNeedsList },
+            { "format 3 + 6 utan lista",  eb_header(3, 40, 10), nullptr, 0, false,
+              HLas::Status::UnsupportedPointFormat, kOnly678 },
+            { "format 3 + 6 med lista",   eb_header(3, 40, 10), &eb_vlr, 1, true,
+              HLas::Status::UnsupportedPointFormat, kOnly678 },
+            { "format 9",                 eb_header(9, 59, 10), nullptr, 0, false,
+              HLas::Status::UnsupportedPointFormat, kFormats },
+            { "format 10 med lista",      eb_header(10, 67, 10), &eb_vlr, 1, true,
+              HLas::Status::UnsupportedPointFormat, kFormats },
+            { "format 7, post kortare än formatet", eb_header(7, 30, 10), nullptr, 0, false,
+              HLas::Status::UnsupportedPointFormat,
+              "FULL source record is shorter than its point format" },
+            { "EB-VLR utan data",         eb_header(6, 48, 10), &eb_null, 1, true,
+              HLas::Status::InvalidHeader, "Extra Bytes VLR has no data" },
+            { "EB-VLR över 65535 byte",   eb_header(6, 48, 10), &eb_huge, 1, true,
+              HLas::Status::InvalidHeader, "Extra Bytes VLR is too large" },
+            { "VLR-lista nullptr",        eb_header(6, 48, 10), nullptr, 2, true,
+              HLas::Status::InvalidHeader, "VLR list is null" },
+        };
+        int rejected = 0;
+        for (const Reject& rj : rejects) {
+            for (int compressed = 0; compressed < 2; ++compressed) {
+                const std::string path = tmp_path(compressed ? "hlas_eb_reject.laz"
+                                                             : "hlas_eb_reject.las");
+                testdata::remove_utf8(path);
+                HLas::Status st;
+                std::string err;
+                if (compressed) {
+                    HLas::LazWriter w;
+                    st = rj.five ? w.create_like(path.c_str(), rj.h, HLas::WriteMode::Full,
+                                                 rj.vlrs, rj.n)
+                                 : w.create_like(path.c_str(), rj.h, HLas::WriteMode::Full);
+                    err = w.last_error();
+                } else {
+                    HLas::LasWriter w;
+                    st = rj.five ? w.create_like(path.c_str(), rj.h, HLas::WriteMode::Full,
+                                                 rj.vlrs, rj.n)
+                                 : w.create_like(path.c_str(), rj.h, HLas::WriteMode::Full);
+                    err = w.last_error();
+                }
+                const bool ok = st == rj.st && err == rj.text &&
+                                !testdata::exists(path.c_str());
+                if (!ok)
+                    printf("  FAIL: %s (%s): status %d, \"%s\"\n", rj.what,
+                           compressed ? "LazWriter" : "LasWriter",
+                           static_cast<int>(st), err.c_str());
+                CHECK(ok);
+                if (ok) ++rejected;
+                testdata::remove_utf8(path);
+            }
+        }
+        printf("  %d av %d avvisningar med rätt status och text\n", rejected,
+               static_cast<int>(2 * (sizeof rejects / sizeof rejects[0])));
+    }
+
+    // --- LITE ur en källa med extra byte: format 6, 30 byte, ingen EB-VLR ---
+    {
+        const uint64_t n = 5000;
+        const HLas::Header h = eb_header(6, 48, n);
+        const std::vector<uint8_t> recs = make_eb_records(6, 18, n, true);
+        const HLas::PointView src = eb_view(recs, h);
+        std::vector<uint8_t> eb_data;
+        add_eb_descriptor(eb_data, 10, "alfa");
+        const HLas::VlrInfo eb_vlr = make_vlr("LASF_Spec", 4, eb_data);
+
+        for (int compressed = 0; compressed < 2; ++compressed) {
+#ifndef HLAS_HAVE_LAZ
+            if (compressed) continue;
+#endif
+            for (int five = 0; five < 2; ++five) {
+                const std::string path = tmp_path(compressed ? "hlas_eb_lite.laz"
+                                                             : "hlas_eb_lite.las");
+                if (compressed) {
+                    HLas::LazWriter w;
+                    CHECK((five ? w.create_like(path.c_str(), h, HLas::WriteMode::Lite, &eb_vlr, 1)
+                                : w.create_like(path.c_str(), h)) == HLas::Status::Ok);
+                    CHECK(w.write(src) == HLas::Status::Ok);
+                    CHECK(w.close() == HLas::Status::Ok);
+                } else {
+                    HLas::LasWriter w;
+                    CHECK((five ? w.create_like(path.c_str(), h, HLas::WriteMode::Lite, &eb_vlr, 1)
+                                : w.create_like(path.c_str(), h)) == HLas::Status::Ok);
+                    CHECK(w.write(src) == HLas::Status::Ok);
+                    CHECK(w.close() == HLas::Status::Ok);
+                }
+                std::vector<uint8_t> head;
+                CHECK(read_head(path, head, 400));
+                if (head.size() == 400) {
+                    CHECK(head[104] == (compressed ? 0x86 : 6));
+                    CHECK(le16(head.data() + 105) == 30);
+                    CHECK(le32(head.data() + 100) == (compressed ? 1u : 0u));
+                    CHECK(le32(head.data() + 96) == (compressed ? 375u + 54u + 40u : 375u));
+                }
+                HLas::Reader r;
+                CHECK(r.open(path.c_str(), HLas::Cache::Off) == HLas::Status::Ok);
+                if (r.is_open()) {
+                    const auto v = r.points();
+                    CHECK(v.count() == n);
+                    CHECK(v.extra_bytes() == 0);
+                    CHECK(find_eb_vlr(r).data == nullptr);
+                    uint64_t bad = 0;
+                    for (uint64_t i = 0; i < n && i < v.count(); ++i)
+                        if (v.raw_x(i) != src.raw_x(i) || v.raw_y(i) != src.raw_y(i) ||
+                            v.raw_z(i) != src.raw_z(i) ||
+                            v.classification(i) != src.classification(i)) ++bad;
+                    CHECK(bad == 0);
+                    r.close();
+                }
+                testdata::remove_utf8(path);
+            }
+        }
+        printf("  LITE ur en källa med extra byte: format 6, 30 byte, ingen EB-VLR\n");
+    }
+
+    // --- Återanvänd skrivare: FULL med extra byte, sedan LITE ---
+    //
+    // create() måste nollställa VLR:en och Byte14-kodaren. Annars får LITE-filen
+    // källans fältbeskrivning och en offset som pekar förbi den, och LAZ-filen
+    // ett Byte14-item utan data.
+    {
+        const uint64_t n = 5000;
+        const HLas::Header h = eb_header(6, 48, n);
+        const std::vector<uint8_t> recs = make_eb_records(6, 18, n, true);
+        const HLas::PointView src = eb_view(recs, h);
+        std::vector<uint8_t> eb_data;
+        add_eb_descriptor(eb_data, 10, "alfa");
+        const HLas::VlrInfo eb_vlr = make_vlr("LASF_Spec", 4, eb_data);
+        double xs[3] = { 600100.0, 600101.0, 600102.0 };
+        double ys[3] = { 6600100.0, 6600101.0, 6600102.0 };
+        double zs[3] = { 10, 11, 12 };
+        uint8_t cs[3] = { 2, 2, 5 };
+
+        for (int compressed = 0; compressed < 2; ++compressed) {
+#ifndef HLAS_HAVE_LAZ
+            if (compressed) continue;
+#endif
+            const std::string full = tmp_path(compressed ? "hlas_eb_reuse_full.laz"
+                                                         : "hlas_eb_reuse_full.las");
+            const std::string lite = tmp_path(compressed ? "hlas_eb_reuse_lite.laz"
+                                                         : "hlas_eb_reuse_lite.las");
+            if (compressed) {
+                HLas::LazWriter w;
+                CHECK(w.create_like(full.c_str(), h, HLas::WriteMode::Full, &eb_vlr, 1)
+                      == HLas::Status::Ok);
+                CHECK(w.write(src) == HLas::Status::Ok);
+                CHECK(w.close() == HLas::Status::Ok);
+                CHECK(w.create_like(lite.c_str(), h) == HLas::Status::Ok);
+                CHECK(w.write(xs, ys, zs, cs, 3) == HLas::Status::Ok);
+                CHECK(w.close() == HLas::Status::Ok);
+            } else {
+                HLas::LasWriter w;
+                CHECK(w.create_like(full.c_str(), h, HLas::WriteMode::Full, &eb_vlr, 1)
+                      == HLas::Status::Ok);
+                CHECK(w.write(src) == HLas::Status::Ok);
+                CHECK(w.close() == HLas::Status::Ok);
+                CHECK(w.create_like(lite.c_str(), h) == HLas::Status::Ok);
+                CHECK(w.write(xs, ys, zs, cs, 3) == HLas::Status::Ok);
+                CHECK(w.close() == HLas::Status::Ok);
+            }
+            // Den okomprimerade filen är bara 375 + 3 * 30 byte lång.
+            const size_t head_len = compressed ? 375 + 54 + 40 : 375;
+            std::vector<uint8_t> head;
+            CHECK(read_head(lite, head, head_len));
+            if (head.size() == head_len) {
+                CHECK(head[104] == (compressed ? 0x86 : 6));
+                CHECK(le16(head.data() + 105) == 30);
+                CHECK(le32(head.data() + 100) == (compressed ? 1u : 0u));
+                CHECK(le32(head.data() + 96) == (compressed ? 375u + 54u + 40u : 375u));
+                if (compressed) CHECK(le16(head.data() + 375 + 54 + 32) == 1);  // bara Point14
+            }
+            if (!compressed) {
+                std::vector<uint8_t> all;
+                CHECK(testdata::read_file(lite, all));
+                CHECK(all.size() == 375u + 3u * 30u);
+            }
+            HLas::Reader r;
+            CHECK(r.open(lite.c_str(), HLas::Cache::Off) == HLas::Status::Ok);
+            if (r.is_open()) {
+                CHECK(r.header().point_count == 3);
+                CHECK(find_eb_vlr(r).data == nullptr);
+                r.close();
+            }
+            testdata::remove_utf8(full);
+            testdata::remove_utf8(lite);
+        }
+        printf("  en återanvänd skrivare bär inte med sig extra byte eller EB-VLR\n");
+    }
+
+    // --- Filer med extra byte som HLas inte har skrivit ---
+    fails += eb_foreign_file(testdata::kEbF6, 6, testdata::kEbF6Count, testdata::kEbF6RecLen,
+                             testdata::kEbF6RecordFnv);
+    fails += eb_foreign_file(testdata::kEbF8, 8, testdata::kEbF8Count, testdata::kEbF8RecLen,
+                             testdata::kEbF8RecordFnv);
     return fails;
 }

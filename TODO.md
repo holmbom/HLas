@@ -130,20 +130,24 @@ proxyfelet på en fil med fler än två klasser.
 
 ## Buggar
 
-- [ ] **LAZ i punktformat 6–7 med två eller fler extra byte läses fel.** Formatet
-      har ett lager och en lagerlängd per extra byte; `Byte14Decoder` läser EN
-      längd och avkodar alla byte ur en ström
-      ([byte14.cpp](src/core/laz/byte14.cpp)). Lagerhuvudet hamnar då 4·(N−1) byte
-      fel, och eftersom alla items längder läses före all data läses också
-      Point14:s lager från fel ställe — hela posten blir fel, inte bara de extra
-      byten. Avkodaren byter dessutom `last_item` vid VARJE kanalbyte, där
-      formatet bara gör det för en kanal som inte använts. Sviten har inget
-      Byte14-prov. ⚠️ Avläst ur referensimplementationens källkod, inte bekräftat
-      med en fil. Rättelsen är första steget i
-      [doc/plans/http-status-extra-byte.md](doc/plans/http-status-extra-byte.md), del 2.
-- [ ] **LAZ i punktformat 8 (RGB + NIR) läses fel**, av samma skäl: formatet har
-      två lagerlängder, en för RGB och en för NIR, och läsaren kör `RGB14Decoder`
-      med en. Samma förbehåll — avläst, inte bekräftat.
+- [ ] **Komprimerade filer i punktformat 4, 5, 9 och 10 går inte att läsa.**
+      Vågformspaketet (Wavepacket13 och Wavepacket14) har ingen avkodare, och
+      filerna ger `LazNotSupported`. Det går att bygga: referensimplementationen
+      stöder dem, och en publik fil i punktformat 10 finns att pröva mot. Både
+      läsning och skrivning.
+- [ ] **Itemversion 1 är inte prövad mot en riktig gammal fil.** Avkodarna är
+      prövade mot chunkar från referensens version 1-kodare, genom läsarens
+      hela väg — men ingen fil skriven på den tiden har funnits att läsa.
+- [ ] **Provet med en oberoende läsare ligger inte i sviten.** Att filer skrivna
+      av `LazWriter` i FULL läses tillbaka utan avvikelser av avkodare vi inte
+      skrivit är gjort för hand, liksom summorna `kEbF6RecordFnv` och
+      `kEbF8RecordFnv` i `tests/test_data.h`. Det sviten själv prövar är att
+      chunken ur de två främmande filerna kodas om byte-identiskt — inte header,
+      VLR:er och chunk-tabell mot en annan läsare. Görs om efter varje ändring i
+      `src/write/`: skriv en fil i FULL per punktformat 6, 7 och 8, med och utan
+      extra byte, och läs den med en annan LAZ-läsare.
+- [ ] **UBSan är inte kört på 1.1.7:s ändringar i `src/core/laz/`.** Det finns
+      inte i Windows-byggena; kör sviten med sanitizers på Linux.
 
 ## Plattformar
 
@@ -189,17 +193,21 @@ ingen cache alls. Rättat i 1.1.4. Se [doc/CHANGELOG.md](doc/CHANGELOG.md).)*
 
 ## Medvetet uppskjutet
 
-**Punktformat 4, 5, 8, 9 och 10 kan varken läsas eller skrivas.**
+**Punktformat 4, 5, 9 och 10 kan varken läsas eller skrivas komprimerade** — se
+Buggar ovan, det ska göras.
 
 | codec | krävs av | avkodare | kodare |
 |---|---|---|---|
 | Wavepacket13 | format 4, 5 | **saknas** | **saknas** |
-| RGBNIR14 | format 8, 10 | ✅ | **saknas** |
+| RGBNIR14 | format 8, 10 | ✅ | ✅ |
 | Wavepacket14 | format 9, 10 | **saknas** | **saknas** |
-| Byte14 (extra bytes) | alla | ✅ | **saknas** |
+| Byte14 (extra byte) | format 6–10 | ✅ | ✅ |
 
-Skälet är detsamma för alla: **ingen testfil att mäta mot**, och referensen stöder
-inte format 4, 5, 9 eller 10 heller — det finns alltså inget facit. Att bygga på
+Extra byte i punktformat 0–3 (BYTE-itemet i version 2) avkodas men har ingen
+kodare, så FULL avvisar en sådan källa.
+
+Vågformsformaten sköts upp för att ingen testfil fanns att mäta mot. Det gäller inte
+längre: en publik fil i punktformat 10 finns, och referensen läser den. Att bygga på
 spekulation är precis vad chunk-cachen avfärdades för.
 
 Läsaren avvisar dem numera med `LazNotSupported` i stället för att tyst hoppa

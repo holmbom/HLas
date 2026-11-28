@@ -8,35 +8,89 @@
 #include "laz/byte_item.h"
 #include "laz/point14.h"
 #include "laz/rgb14.h"
+#include "laz/nir14.h"
 #include "laz/byte14.h"
+#include "laz/item_context.h"
+#include "laz/items_v1.h"
 #include <cstring>
+#include <memory>
+#include <new>
 
 namespace HLas::detail {
 
 using namespace laz;
 
+namespace {
+
+// Allokerar bufferten för `count` uppackade poster. Antalet kommer ur
+// filhuvudet, så storleken prövas mot spill innan något allokeras, och en
+// allokering som ändå misslyckas blir en felkod i stället för ett
+// std::bad_alloc ut ur biblioteket: resten av läsningen rapporterar med
+// ErrorCode, och en anropare som fångar felkoder men inte undantag hade annars
+// fått processen nedlagd.
+//
+// Anroparen har redan prövat antalet mot det filen kan innehålla; det som
+// återstår här är ett antal som är rimligt för filen men för stort för
+// maskinen.
+ErrorCode allocate_records(std::vector<uint8_t>& out, uint64_t count,
+                           uint16_t record_length) {
+    if (record_length != 0 && count > out.max_size() / record_length)
+        return ErrorCode::CorruptChunk;
+    try {
+        out.resize(static_cast<size_t>(count) * record_length);
+    } catch (const std::bad_alloc&) {
+        out.clear();
+        out.shrink_to_fit();
+        return ErrorCode::FileOpenFailed;
+    }
+    return ErrorCode::Ok;
+}
+
+} // namespace
+
 ErrorCode LazReader::layout_from_vlr(const LazVlrData& laz) {
-    bool has_point14 = false, has_rgbnir14 = false;
+    bool has_point14 = false;
     Layout l{};
     for (const auto& item : laz.items) {
+        // Version 3 och 4 kodar itemen likadant utom vid kanalbyte, och den
+        // skillnaden bärs som en parameter till avkodarna. Någon annan version
+        // har formatet inte, och att avkoda den som 3 eller 4 hade gett fel
+        // värden utan felkod.
+        const uint16_t v = layered_item_version(item.version);
         switch (item.type) {
-            case LazItemType::Point14:   has_point14 = true; l.point14_size = item.size; break;
-            case LazItemType::RGB14:     l.has_rgb = true; l.rgb_size = item.size; break;
-            case LazItemType::RGBNIR14:  has_rgbnir14 = true; l.has_rgb = true; l.rgb_size = item.size; break;
-            case LazItemType::Byte14:    l.has_byte = true; l.byte_size = item.size; break;
-            default: break;
+            case LazItemType::Point14:
+                has_point14 = true; l.point14_size = item.size; l.point14_version = v; break;
+            case LazItemType::RGB14:
+                l.has_rgb = true; l.rgb_size = item.size; l.rgb_version = v; break;
+            case LazItemType::RGBNIR14:
+                l.has_nir = true; l.has_rgb = true; l.rgb_size = item.size; l.rgb_version = v; break;
+            case LazItemType::Byte14:
+                l.has_byte = true; l.byte_size = item.size; l.byte_version = v; break;
+            default:
+                // Ett item vi inte avkodar har ändå sina lagerlängder i chunkens
+                // huvud och sina byte i posten, så allt som kommer efter det
+                // hamnar ur fas: filen hade lästs UTAN FEL men till skräp. Det
+                // gäller i praktiken Wavepacket14, alltså punktformat 9 och 10.
+                return ErrorCode::LazNotSupported;
         }
+        if (v == 0)
+            return ErrorCode::LazNotSupported;
     }
     if (!has_point14)
         return ErrorCode::LazNotSupported;
 
     // Objektstorlekarna kommer ur LAZ-VLR:n, alltså ur filen, men avkodarna
-    // skriver fasta antal byte: Point14 alltid 30, RGB alltid 6. Utan den här
-    // kontrollen kan en trasig VLR få en avkodad post att spilla ur sin plats
-    // trots att kapacitetskontrollen på punktantalet gick igenom.
+    // skriver fasta antal byte: Point14 alltid 30, RGB alltid 6, RGBNIR 8, och
+    // Byte14 en per extra byte. Utan den här kontrollen kan en trasig VLR få en
+    // avkodad post att spilla ur sin plats trots att kapacitetskontrollen på
+    // punktantalet gick igenom.
     if (l.point14_size != 30)
         return ErrorCode::CorruptVlr;
-    if (l.has_rgb && l.rgb_size != (has_rgbnir14 ? 8 : 6))
+    if (l.has_rgb && l.rgb_size != (l.has_nir ? 8 : 6))
+        return ErrorCode::CorruptVlr;
+    // Ett Byte14-item utan byte har inga lager, och ett lagerhuvud på noll
+    // längder hade gjort chunken tvetydig.
+    if (l.has_byte && l.byte_size == 0)
         return ErrorCode::CorruptVlr;
 
     const uint32_t item_total = uint32_t(l.point14_size) +
@@ -52,15 +106,18 @@ ErrorCode LazReader::layout_from_vlr(const LazVlrData& laz) {
 
 ErrorCode LazReader::init_layout(const ParsedHeader& header,
                                  const std::vector<Vlr>& vlrs) {
-    format_ = header.point_format_id;
-    record_length_ = header.point_record_length;
-    point_count_ = header.point_count;
-    class_offset_ = (format_ <= 5) ? 15 : 16;
-
     LazVlrData laz{};
     ErrorCode ec = parse_laz_vlr(vlrs, laz);
     if (ec != ErrorCode::Ok)
         return ec;
+    return init_layout(header, laz);
+}
+
+ErrorCode LazReader::init_layout(const ParsedHeader& header, const LazVlrData& laz) {
+    format_ = header.point_format_id;
+    record_length_ = header.point_record_length;
+    point_count_ = header.point_count;
+    class_offset_ = (format_ <= 5) ? 15 : 16;
     return layout_from_vlr(laz);
 }
 
@@ -109,11 +166,17 @@ ErrorCode LazReader::decompress_chunk(const uint8_t* data, size_t len,
 
     const uint8_t* seed_byte14 = layout_.has_byte ? (seed + seed_off) : nullptr;
 
+    // RGBNIR14 är ett item med två lager: RGB-delen (sex byte) avkodas som
+    // RGB14, NIR-delen (två byte) av Nir14Decoder. RGB:s längd och data ligger
+    // före NIR:s, och båda före Byte14:s.
+    const bool has_nir = layout_.has_nir;
+
     // Lagerhuvudena måste rymmas innan vi läser dem. Avkodarnas read_chunk_sizes
     // tar ingen slutpekare — de litar på att anroparen har kontrollerat.
     const uint64_t hdr_bytes = Point14Decoder::kChunkSizeHeaderBytes +
                                (layout_.has_rgb ? RGB14Decoder::kChunkSizeHeaderBytes : 0) +
-                               (layout_.has_byte ? Byte14Decoder::kChunkSizeHeaderBytes : 0);
+                               (has_nir ? Nir14Decoder::kChunkSizeHeaderBytes : 0) +
+                               (layout_.has_byte ? byte14_size_header_bytes(layout_.byte_size) : 0);
     const uint64_t consumed = uint64_t(record_length_) + 4 + hdr_bytes;
     if (len < consumed)
         return ErrorCode::ReadPastEnd;
@@ -125,14 +188,19 @@ ErrorCode LazReader::decompress_chunk(const uint8_t* data, size_t len,
     if (layout_.has_rgb)
         rgb_dec.read_chunk_sizes(ptr);
 
+    Nir14Decoder nir_dec;
+    if (has_nir)
+        nir_dec.read_chunk_sizes(ptr);
+
     Byte14Decoder byte_dec;
     if (layout_.has_byte)
-        byte_dec.read_chunk_sizes(ptr);
+        byte_dec.read_chunk_sizes(ptr, layout_.byte_size);
 
     // Lagerlängderna kommer också ur chunken. init_chunk kopierar blint så många
     // byte som de påstår — de måste rymmas i det som är kvar av indata.
     const uint64_t payload = p14.declared_layer_bytes() +
                              (layout_.has_rgb ? rgb_dec.declared_layer_bytes() : 0) +
+                             (has_nir ? nir_dec.declared_layer_bytes() : 0) +
                              (layout_.has_byte ? byte_dec.declared_layer_bytes() : 0);
     if (payload > len - consumed)
         return ErrorCode::CorruptChunk;
@@ -141,9 +209,11 @@ ErrorCode LazReader::decompress_chunk(const uint8_t* data, size_t len,
 
     p14.init_chunk(ptr, seed_point14);
     if (layout_.has_rgb)
-        rgb_dec.init_chunk(ptr, seed_rgb14, context);
+        rgb_dec.init_chunk(ptr, seed_rgb14, context, layout_.rgb_version);
+    if (has_nir)
+        nir_dec.init_chunk(ptr, seed_rgb14 + 6, context, layout_.rgb_version);
     if (layout_.has_byte)
-        byte_dec.init_chunk(ptr, seed_byte14, layout_.byte_size, context);
+        byte_dec.init_chunk(ptr, seed_byte14, context, layout_.byte_version);
 
     for (uint32_t pi = 0; pi < pts_in_chunk; ++pi) {
         uint8_t* dst = out + static_cast<size_t>(pi) * record_length_;
@@ -152,14 +222,21 @@ ErrorCode LazReader::decompress_chunk(const uint8_t* data, size_t len,
             continue;
         }
         uint16_t off = 0;
+        const uint32_t prev_channel = context;
         p14.decompress(context, dst + off);
         off += layout_.point14_size;
+        // De övriga itemen får inte kanalen rakt av i version 3 — se
+        // item_context(). Point14:s version avgör, för det är den som lämnar
+        // över kontexten.
+        const uint32_t ictx = item_context(prev_channel, context, layout_.point14_version);
         if (layout_.has_rgb) {
-            rgb_dec.decompress(context, dst + off);
+            rgb_dec.decompress(ictx, dst + off);
+            if (has_nir)
+                nir_dec.decompress(ictx, dst + off + 6);
             off += layout_.rgb_size;
         }
         if (layout_.has_byte)
-            byte_dec.decompress(context, dst + off);
+            byte_dec.decompress(ictx, dst + off);
     }
 
     return ErrorCode::Ok;
@@ -179,16 +256,19 @@ ErrorCode LazReader::init(const ParsedHeader& header, const uint8_t* file_buffer
         return ec;
 
     if (laz.compressor == LazCompressor::None) {
-        // Uncompressed LAZ file — just copy point data directly
-        uint64_t data_end = static_cast<uint64_t>(header.offset_to_point_data)
-                          + point_count_ * record_length_;
-        if (data_end > file_size)
+        // Uncompressed LAZ file — just copy point data directly. Punktdatan
+        // måste rymmas i filen; prövat med division, eftersom produkten av ett
+        // orimligt antal och postlängden kan spilla över uint64.
+        const uint64_t offset = header.offset_to_point_data;
+        if (offset > file_size ||
+            (record_length_ != 0 && point_count_ > (file_size - offset) / record_length_))
             return ErrorCode::ReadPastEnd;
 
-        decompressed_.resize(point_count_ * record_length_);
-        std::memcpy(decompressed_.data(),
-                    file_buffer + header.offset_to_point_data,
-                    decompressed_.size());
+        ec = allocate_records(decompressed_, point_count_, record_length_);
+        if (ec != ErrorCode::Ok)
+            return ec;
+        if (!decompressed_.empty())
+            std::memcpy(decompressed_.data(), file_buffer + offset, decompressed_.size());
         return ErrorCode::Ok;
     }
 
@@ -319,8 +399,6 @@ ErrorCode LazReader::decompress_all(const uint8_t* file_buffer, size_t file_size
         return ErrorCode::Ok;
     }
 
-    decompressed_.resize(point_count_ * record_length_);
-
     // Determine which item decoders are needed
     bool has_gps = false, has_rgb = false, has_byte = false;
     uint16_t byte_size = 0;
@@ -328,13 +406,23 @@ ErrorCode LazReader::decompress_all(const uint8_t* file_buffer, size_t file_size
     uint16_t gps_size = 0;
     uint16_t rgb_size = 0;
 
+    // Itemversion 1 och 2 är två olika kodningar, och versionen gäller varje
+    // item för sig. Någon annan version har formatet inte för de här itemen.
     bool has_point10 = false;
+    bool p10_v1 = false, gps_v1 = false, rgb_v1 = false, byte_v1 = false;
     for (const auto& item : laz.items) {
+        if (item.version != 1 && item.version != 2)
+            return ErrorCode::LazNotSupported;
+        const bool v1 = item.version == 1;
         switch (item.type) {
-            case LazItemType::Point10:  has_point10 = true; point10_size = item.size; break;
-            case LazItemType::GPSTime11: has_gps = true; gps_size = item.size; break;
-            case LazItemType::RGB12:    has_rgb = true; rgb_size = item.size; break;
-            case LazItemType::Byte:     has_byte = true; byte_size = item.size; break;
+            case LazItemType::Point10:
+                has_point10 = true; point10_size = item.size; p10_v1 = v1; break;
+            case LazItemType::GPSTime11:
+                has_gps = true; gps_size = item.size; gps_v1 = v1; break;
+            case LazItemType::RGB12:
+                has_rgb = true; rgb_size = item.size; rgb_v1 = v1; break;
+            case LazItemType::Byte:
+                has_byte = true; byte_size = item.size; byte_v1 = v1; break;
             default:
                 // Ett OKÄNT item fick tidigare bara passera. Items delar EN
                 // aritmetisk ström och ligger efter varandra i posten, så ett
@@ -365,8 +453,29 @@ ErrorCode LazReader::decompress_all(const uint8_t* file_buffer, size_t file_size
 
     uint32_t chunk_size = laz.chunk_size;
     uint32_t num_chunks = static_cast<uint32_t>(chunk_offsets_.size());
+
+    // Punktantalet kommer ur filhuvudet, men chunkarna rymmer högst
+    // `chunk_size` punkter var, och en ensam punktvis ström högst ett uint32.
+    // Fler än så slutar i CorruptChunk efter avkodningen ändå — prövat här
+    // innan bufferten för dem allokeras.
+    const uint64_t capacity = (laz.compressor == LazCompressor::Pointwise)
+                            ? uint64_t(0xFFFFFFFFu)
+                            : uint64_t(num_chunks) * chunk_size;
+    if (point_count_ > capacity)
+        return ErrorCode::CorruptChunk;
+    ErrorCode ec = allocate_records(decompressed_, point_count_, record_length_);
+    if (ec != ErrorCode::Ok)
+        return ec;
     uint64_t points_remaining = point_count_;
     uint64_t out_offset = 0;
+
+    // Version 1-avkodarna skapas en gång och sätts upp på nytt per chunk med
+    // init(). De ligger på heapen: Point10:s modeller är ett par tiotal kB, och
+    // stacken är liten på en del plattformar.
+    std::unique_ptr<Point10V1Decoder>   p10_1  = p10_v1  ? std::make_unique<Point10V1Decoder>()   : nullptr;
+    std::unique_ptr<GPSTime11V1Decoder> gps_1  = (has_gps && gps_v1)   ? std::make_unique<GPSTime11V1Decoder>() : nullptr;
+    std::unique_ptr<RGB12V1Decoder>     rgb_1  = (has_rgb && rgb_v1)   ? std::make_unique<RGB12V1Decoder>()     : nullptr;
+    std::unique_ptr<ByteV1Decoder>      byte_1 = (has_byte && byte_v1) ? std::make_unique<ByteV1Decoder>()      : nullptr;
 
     for (uint32_t ci = 0; ci < num_chunks; ++ci) {
         uint32_t pts_in_chunk;
@@ -418,51 +527,43 @@ ErrorCode LazReader::decompress_all(const uint8_t* file_buffer, size_t file_size
         dec.init(ptr, remaining);
 
         Point10Decoder p10;
-        p10.init(dec);
+        if (p10_1) p10_1->init(dec); else p10.init(dec);
 
         GPSTime11Decoder gps_dec;
-        if (has_gps) gps_dec.init(dec);
+        if (gps_1) gps_1->init(dec); else if (has_gps) gps_dec.init(dec);
 
         RGB12Decoder rgb_dec;
-        if (has_rgb) rgb_dec.init(dec);
+        if (rgb_1) rgb_1->init(dec); else if (has_rgb) rgb_dec.init(dec);
 
         ByteDecoder byte_dec;
-        if (has_byte) byte_dec.init(dec, byte_size);
+        if (byte_1) byte_1->init(dec, byte_size); else if (has_byte) byte_dec.init(dec, byte_size);
 
-        // Decompress each point in chunk
+        // Decompress each point in chunk. Första punkten är seed-posten, som
+        // varje avkodare lämnar ut oförändrad och börjar räkna från.
         for (uint32_t pi = 0; pi < pts_in_chunk; ++pi) {
             uint8_t* out = decompressed_.data() + out_offset;
             uint16_t off = 0;
+            const bool first = pi == 0;
 
-            if (pi == 0) {
-                // First point: use seed
-                p10.decompress(seed_point10, out + off);
-            } else {
-                p10.decompress(nullptr, out + off);
-            }
+            if (p10_1) p10_1->decompress(first ? seed_point10 : nullptr, out + off);
+            else       p10.decompress(first ? seed_point10 : nullptr, out + off);
             off += point10_size;
 
             if (has_gps) {
-                if (pi == 0)
-                    gps_dec.decompress(seed_gps, out + off);
-                else
-                    gps_dec.decompress(nullptr, out + off);
+                if (gps_1) gps_1->decompress(first ? seed_gps : nullptr, out + off);
+                else       gps_dec.decompress(first ? seed_gps : nullptr, out + off);
                 off += gps_size;
             }
 
             if (has_rgb) {
-                if (pi == 0)
-                    rgb_dec.decompress(seed_rgb, out + off);
-                else
-                    rgb_dec.decompress(nullptr, out + off);
+                if (rgb_1) rgb_1->decompress(first ? seed_rgb : nullptr, out + off);
+                else       rgb_dec.decompress(first ? seed_rgb : nullptr, out + off);
                 off += rgb_size;
             }
 
             if (has_byte) {
-                if (pi == 0)
-                    byte_dec.decompress(seed_byte, out + off);
-                else
-                    byte_dec.decompress(nullptr, out + off);
+                if (byte_1) byte_1->decompress(first ? seed_byte : nullptr, out + off);
+                else        byte_dec.decompress(first ? seed_byte : nullptr, out + off);
                 off += byte_size;
             }
 
@@ -496,9 +597,28 @@ ErrorCode LazReader::decompress_all_layered(const uint8_t* file_buffer, size_t f
     if (ec != ErrorCode::Ok)
         return ec;
 
-    decompressed_.resize(point_count_ * record_length_);
-
     const uint32_t num_chunks = static_cast<uint32_t>(chunk_offsets_.size());
+
+    // Varje chunk bär sitt punktantal direkt efter seed-posten, och summan
+    // måste vara filhuvudets antal — annars slutar avkodningen i CorruptChunk
+    // ändå. Prövat här, innan bufferten allokeras, så att ett orimligt antal i
+    // filhuvudet inte blir en allokering.
+    uint64_t declared = 0;
+    for (uint32_t ci = 0; ci < num_chunks; ++ci) {
+        const uint64_t chunk_pos = chunk_offsets_[ci];
+        if (chunk_pos >= file_size || file_size - chunk_pos < uint64_t(record_length_) + 4)
+            return ErrorCode::ReadPastEnd;
+        uint32_t pts_in_chunk;
+        std::memcpy(&pts_in_chunk, file_buffer + chunk_pos + record_length_, 4);
+        declared += pts_in_chunk;
+    }
+    if (declared != point_count_)
+        return ErrorCode::CorruptChunk;
+
+    ec = allocate_records(decompressed_, point_count_, record_length_);
+    if (ec != ErrorCode::Ok)
+        return ec;
+
     uint64_t out_offset = 0;
 
     for (uint32_t ci = 0; ci < num_chunks; ++ci) {

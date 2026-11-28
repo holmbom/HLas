@@ -1,5 +1,7 @@
 #pragma once
+#include "las_types.h"
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
@@ -60,13 +62,49 @@ inline constexpr uint16_t las_record_len(uint8_t format) {
 
 // Vilka format skrivarna kan producera i FULL.
 //
-// Format 4 och 5 kräver Wavepacket13, format 8 RGBNIR14, format 9 Wavepacket14
-// och format 10 båda. Av dem finns bara RGBNIR14 som AVKODARE; ingen finns som
-// kodare, och det finns ingen testfil att verifiera mot. Gränsen är alltså densamma för LAS- och LAZ-skrivningen även om
-// den okomprimerade vägen inte behöver någon codec: en post vi inte kan LÄSA
-// tillbaka och jämföra är en post vi inte kan påstå att vi bevarat.
+// 0-3 kodas med Point10, GPSTime11 och RGB12; 6-8 med Point14, RGB14 och
+// NIR14. Format 4 och 5 kräver Wavepacket13, format 9 Wavepacket14 och format
+// 10 båda, och inget av dem finns som kodare. Gränsen är densamma för LAS- och
+// LAZ-skrivningen även om den okomprimerade vägen inte behöver någon codec: en
+// post vi inte kan skriva som LAZ och läsa tillbaka är en post vi inte har
+// prövat att vi bevarar.
 inline constexpr bool writer_supported_format(uint8_t format) {
-    return format <= 3 || format == 6 || format == 7;
+    return format <= 3 || format == 6 || format == 7 || format == 8;
+}
+
+// Vilka format FULL kan skriva med extra byte.
+//
+// I punktformat 6-8 kodas de extra byten som ett eget item (Byte14) med ett
+// lager per byte. Punktformat 0-3 skulle kräva det äldre byte-itemet, som inte
+// finns som kodare — och LAS-skrivaren håller samma gräns, av samma skäl som
+// writer_supported_format().
+inline constexpr bool writer_supports_extra_bytes(uint8_t format) {
+    return format == 6 || format == 7 || format == 8;
+}
+
+// Fyller ett 54 byte VLR-huvud: reserverat fält noll, user id (högst 16 tecken,
+// nollutfyllt), record id, längden på datadelen och en beskrivning (högst 31
+// tecken, alltid nollterminerad).
+//
+// Det enda stället skrivarna bygger ett VLR-huvud på. LAZ-VLR:n och Extra
+// Bytes-VLR:en går båda hit, så fältens ordning och utfyllnad är densamma.
+inline void build_vlr_header(uint8_t* out54, const char* user_id, uint16_t record_id,
+                             uint16_t length_after_header, const char* description) {
+    VlrHeader h{};
+    if (user_id) {
+        std::size_t n = 0;
+        while (n < sizeof h.user_id && user_id[n]) ++n;
+        std::memcpy(h.user_id, user_id, n);
+    }
+    h.record_id = record_id;
+    h.record_length = length_after_header;
+    if (description) {
+        std::size_t n = 0;
+        while (n + 1 < sizeof h.description && description[n]) ++n;
+        std::memcpy(h.description, description, n);
+    }
+    static_assert(sizeof h == 54);
+    std::memcpy(out54, &h, sizeof h);
 }
 
 struct QuantOptions {

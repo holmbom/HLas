@@ -64,7 +64,7 @@ respektive `CMakeLists.txt`, så ett felaktigt beroende blir ett kompileringsfel
 `HLas` är ett INTERFACE-paraply som länkar alla tre. Den som bara vill läsa
 punkter kan länka `HLas::core` ensam — den drar inte in DEM eller cachen.
 
-- `src/core/laz/` - LAZ-avkodare OCH -kodare (aritmetisk kodare/avkodare, Point10, GPSTime11, RGB12, Point14, RGB14, Byte14)
+- `src/core/laz/` - LAZ-avkodare OCH -kodare (aritmetisk kodare/avkodare, Point10, GPSTime11, RGB12, Point14, RGB14, NIR, Byte14)
 - `src/core/laz_reader.h` + `.cpp` - LAZ reader orchestration (chunk table, item dispatch)
 - `src/core/laz_vlr.h` - LAZ VLR parser
 - `src/core/point_source.h` - Icke-ägande vy över punktbufferten (base + index * stride). Sömmen som gör att dem/ och manager/ slipper veta vilken backend punkterna kom ur.
@@ -435,11 +435,32 @@ FULL sätts bara via `create_like(path, source, WriteMode::Full)`. `create()` me
 `mode == Full` returnerar `InvalidHeader` — utan en källa finns inget format och ingen
 kvantisering att ärva, och läget hade tyst fallit tillbaka på format 6.
 
-**Stödda källformat är 0–3, 6 och 7.** Format 4 och 5 bär ett `Wavepacket13`-item och
-8–10 kräver `Byte14` eller NIR; ingen av dem finns som codec och det finns ingen testfil
-att verifiera mot, så de ger `UnsupportedPointFormat`. Extra bytes likaså. En översättning
-mellan formaten vore en *konvertering*, inte ett bevarande, och hör inte hemma bakom ett
-läge som heter FULL.
+**Stödda källformat är 0–3, 6, 7 och 8.** Format 4, 5, 9 och 10 bär vågformsdata
+(`Wavepacket13`/`Wavepacket14`), som inte finns som codec, och ger
+`UnsupportedPointFormat`. En översättning mellan formaten vore en *konvertering*, inte ett
+bevarande, och hör inte hemma bakom ett läge som heter FULL.
+
+**Extra byte bevaras för punktformat 6, 7 och 8** — det posten bär utöver formatets
+baslängd, typiskt skannerns egna attribut. Vägen är den `create_like()` som tar källans
+VLR:er:
+
+```cpp
+std::vector<HLas::VlrInfo> vlrs;
+for (uint32_t i = 0; i < reader.vlr_count(); ++i) vlrs.push_back(reader.vlr(i));
+w.create_like(path, reader.header(), HLas::WriteMode::Full, vlrs.data(), uint32_t(vlrs.size()));
+```
+
+`Reader` och `CopcReader` har båda `vlr_count()`/`vlr(i)`. Skrivaren letar själv upp
+Extra Bytes-VLR:en (`LASF_Spec`/4) och för över den, så att en läsare kan tolka fälten;
+allt annat i listan ignoreras. Saknas den skrivs byten ändå, utan beskrivning — som i
+källan. VLR:en ligger FÖRE LAZ-VLR:en, och den flyttar både `offset_to_point_data` och
+chunk-tabellens pekare.
+
+⛔ **Treargumentsvarianten avvisar en källa med extra byte**, och det är avsiktligt: den
+har ingen VLR-lista, och att skriva byten utan att ens ha frågat efter deras beskrivning
+vore att tappa den i tysthet. Format 0–3 med extra byte avvisas i båda varianterna.
+FULL-kontrollerna finns på ETT ställe, `plan_full_source()` i
+[full_source.h](src/write/full_source.h), delat av båda skrivarna.
 
 **Filversionen följer punktformatet, inte källans versionsfält:** LAS 1.2 med 227-bytes
 header för punktformat 0–5, LAS 1.4 med 375 för 6 och uppåt. Punktformat 6 finns inte i
@@ -499,8 +520,8 @@ fil andra verktyg läser.
 - `close()` — **måste** anropas, den skriver om headern med verkligt antal och utbredning.
 
 LITE skriver LAS 1.4 punktformat 6 (30 B/pt). Inte 1.2 format 0: där delar klassificeringen
-byte med flaggbitar, så klasser över 31 förvanskas. FULL skriver källans format — 0–3, 6
-eller 7 — och filversionen följer formatet. Utbredningen i headern beskriver de
+byte med flaggbitar, så klasser över 31 förvanskas. FULL skriver källans format — 0–3, 6,
+7 eller 8 — och filversionen följer formatet. Utbredningen i headern beskriver de
 *lagrade* koordinaterna, alltså efter kvantisering.
 
 `LazWriter` har samma API och skriver samma format, komprimerat. Kodningen är **vår egen**
@@ -554,7 +575,50 @@ Två fällor i den, båda dokumenterade i koden:
 som *redan* använts pekar formatet fortfarande på föregående kanals färg — både för
 prediktionen och för tillbakaskrivningen — medan modellerna hämtas ur den nya kanalen.
 Andra läsare tolkar filerna så. HLas gjorde "rätt" fram till 1.1.2 och avkodade därför
-flerkanaliga format 7-filer med fel färger.
+flerkanaliga format 7-filer med fel färger. NIR och Byte14 har samma egenhet.
+
+⛔ **RGB14, NIR och Byte14 kodas INTE i punktens scannerkanal.** Kontexten de får är
+kanalen bara vid den punkt där kanalen BYTS; för en punkt i samma kanal som föregående
+är den 0 — också när kanalen är 1, 2 eller 3 — och då byter de kontext till 0. Regeln
+ligger på ett ställe, `item_context()` i
+[item_context.h](src/core/laz/item_context.h), och används av läsaren, skrivaren och
+proven. Med kanalen rakt av läses och skrivs en fil där en kanal utom 0 håller i sig över
+två punkter med fel färg. Vektorerna i `golden_ref.h` kan inte se det: i dem byter kanalen
+vid varje punkt eller inte alls, och då ger båda tolkningarna samma svar.
+
+⛔ **Point14 räknar returerna mot den NYA kanalens senaste punkt** efter ett kanalbyte.
+`lpr`, som väljer modell för `changed_values`, hör till föregående punkt — men
+returnumret och antalet returer avkodas mot kanalens egen senaste post. För en kanal som
+just tagits i bruk är de samma post, så en förväxling syns först vid ett byte TILLBAKA
+till en använd kanal — och då blir allt som följer i chunken fel.
+
+**Byte14 har ETT lager per extra byte** — en egen aritmetisk ström och en egen längd i
+chunkens lagerhuvud — och ett lager vars byte aldrig ändras i chunken har längden noll.
+Varje byte kodas ändå för varje punkt, annars hamnar modellerna ur fas. Lagerhuvudets
+storlek beror alltså på antalet extra byte, och eftersom alla items längder läses före
+all data avgör den också var Point14:s lager börjar: ett fel där ger hela posten fel,
+utan felkod.
+
+⛔ **Båda egenheterna ovan gäller itemversion 3. Version 4 har ingen av dem.** Där får
+de övriga itemen punktens kanal rakt av, och det senaste värdet följer alltid med till
+den nya kanalen. Point14 kodas likadant i båda. Skillnaden står på ETT ställe —
+`item_context()` och `last_follows_channel()` i
+[item_context.h](src/core/laz/item_context.h) — och versionen läses ur LAZ-VLR:en per
+item, så en fil får blanda dem. Skrivaren skriver version 3, som referensen gör för
+LAS 1.4; kodarna kan båda.
+
+Läsaren känner version 2, 3 och 4 av de lagerindelade itemen (2 läses som 3) och
+version 1 och 2 av de punktvisa i punktformat 0–3. Version 1 är en helt egen kodning
+([items_v1.h](src/core/laz/items_v1.h)), bara avkodning. En version som inte finns i
+formatet ger `LazNotSupported`: där finns inget att avkoda rätt, och en gissning hade
+gett fel värden utan felkod. Detsamma gäller ett item läsaren inte har en avkodare för
+— vågformspaketet i punktformat 9 och 10 — eftersom dess lagerlängder står kvar i
+chunkhuvudet och förskjuter allt som följer.
+
+**Punktformat 8 har två lager för färgen**: RGB och NIR, i den ordningen, med var sin
+längd. RGB-delen är samma codec som i format 7; NIR är en egen
+([nir14.h](src/core/laz/nir14.h)). Lagerordningen i chunken är Point14:s nio, RGB, NIR
+och sist Byte14:s — först alla längder, sedan alla data.
 
 Uppmätt mot referensen på 10 653 336 punkter ur autzen.las, samma skala och offset:
 utdatan är **byte-identisk** så när som på 35 byte, alla i header och VLR — 29 av dem ren
@@ -801,6 +865,28 @@ avlästa ur facit, inte påstådda. `tests/test_golden.cpp` driver
 `Point14Decoder`/`RGB14Decoder` direkt och testar alltså algoritmerna, inte
 VLR-tolkningen eller item-dispatchen i `LazReader::decompress_chunk`; de täcks
 av de filbaserade testerna.
+
+[tests/golden_ref_eb.h](tests/golden_ref_eb.h) och
+[tests/golden_ref_nir.h](tests/golden_ref_nir.h) är samma sak för extra byte och för
+punktformat 8. De är genererade med referensimplementationen genom ett skript utanför
+repot, och innan en chunk togs med lästes filen tillbaka av TVÅ avkodare vi inte skrivit.
+Fallen med tänder är de där scannerkanalen håller i sig och sedan byter tillbaka till en
+kanal som redan använts: `Eb_channels`, `Nir_channels` och `Eb_channel_returns`, där
+varje kanal dessutom har sitt eget antal returer.
+
+[tests/golden_ref_v4.h](tests/golden_ref_v4.h) har nio fall i itemversion 4, kodade av
+referensens version 4-kodare, och [tests/golden_ref_v1.h](tests/golden_ref_v1.h) åtta
+fall i version 1 för punktformat 0–3. Sju av de nio version 4-fallen ger ANDRA byte än
+samma poster i version 3, och provet kräver också att de ger fel poster lästa som
+version 3 — annars hade en läsare som struntar i versionen klarat dem. ⚠️ Extra byte i
+version 1 är bara bekräftat mot referensen: den oberoende avkodaren ger andra poster där.
+
+Två publika filer skrivna av andra verktyg prövas också, se
+[tests/test_data.h](tests/test_data.h): punktformat 6 med 16 extra byte och punktformat 8
+med 3. För båda jämförs de uppackade posterna mot en summa räknad på referensens
+uppackning, och filens enda chunk kodas om **byte-identiskt**
+([test_byte14.cpp](tests/test_byte14.cpp)). Skrivna i FULL av `LazWriter` ger de
+samma chunk-byte som källfilen.
 
 [tests/golden_ref10.h](tests/golden_ref10.h) är samma sak för punktformat
 0–5, som har ett **annat filupplägg**: compressor 2 har ingen lagerindelning alls.
