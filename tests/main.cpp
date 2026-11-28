@@ -14,6 +14,7 @@ int test_copc();
 int test_copc_root_extent();
 int test_copc_reader();
 int test_net_settings();
+int test_net_errors();
 int test_point_view();
 int test_point_view_files();
 int test_classification_flags();
@@ -40,6 +41,7 @@ int main() {
     fails += test_copc_root_extent();
     fails += test_copc_reader();
     fails += test_net_settings();
+    fails += test_net_errors();
     fails += test_point_view();
     fails += test_point_view_files();
     fails += test_classification_flags();

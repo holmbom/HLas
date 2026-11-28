@@ -130,7 +130,20 @@ proxyfelet på en fil med fler än två klasser.
 
 ## Buggar
 
-*(inga kända)*
+- [ ] **LAZ i punktformat 6–7 med två eller fler extra byte läses fel.** Formatet
+      har ett lager och en lagerlängd per extra byte; `Byte14Decoder` läser EN
+      längd och avkodar alla byte ur en ström
+      ([byte14.cpp](src/core/laz/byte14.cpp)). Lagerhuvudet hamnar då 4·(N−1) byte
+      fel, och eftersom alla items längder läses före all data läses också
+      Point14:s lager från fel ställe — hela posten blir fel, inte bara de extra
+      byten. Avkodaren byter dessutom `last_item` vid VARJE kanalbyte, där
+      formatet bara gör det för en kanal som inte använts. Sviten har inget
+      Byte14-prov. ⚠️ Avläst ur referensimplementationens källkod, inte bekräftat
+      med en fil. Rättelsen är första steget i
+      [doc/plans/http-status-extra-byte.md](doc/plans/http-status-extra-byte.md), del 2.
+- [ ] **LAZ i punktformat 8 (RGB + NIR) läses fel**, av samma skäl: formatet har
+      två lagerlängder, en för RGB och en för NIR, och läsaren kör `RGB14Decoder`
+      med en. Samma förbehåll — avläst, inte bekräftat.
 
 ## Plattformar
 
@@ -143,6 +156,10 @@ proxyfelet på en fil med fler än två klasser.
       8.22) bygger det och sviten går, men för MSVC finns inget libcurl på
       maskinen, så `src/net/` har aldrig kompilerats med MSVC — och releasen har
       därför inget `-net`-paket för MSVC.
+- [ ] **Proven mot den lokala HTTP-servern är bara körda på Windows.** Serverns
+      POSIX-gren i `tests/test_net_errors.cpp` — `MSG_NOSIGNAL`, och
+      `SO_NOSIGPIPE` på macOS — är skriven blint och har aldrig kompilerats.
+      Releasebygget för Linux bygger `-net` utan tester, så det fångar det inte.
 - [ ] **Ingen CI.** Fyra av 1.1.4:s fem Windows-fel hade fångats av ett bygge per
       plattform. De hittades i stället för att någon råkade öppna repot på en
       annan maskin, efter att taggen redan var pushad.

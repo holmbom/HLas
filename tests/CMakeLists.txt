@@ -9,6 +9,7 @@ add_executable(HLas_tests
     test_copc.cpp
     test_copc_reader.cpp
     test_net_settings.cpp
+    test_net_errors.cpp
     test_point_view.cpp
     test_las_writer.cpp
     test_laz_encoder.cpp
@@ -20,6 +21,17 @@ add_executable(HLas_tests
     test_sidecar_lite.cpp
 )
 target_link_libraries(HLas_tests PRIVATE HLas)
+
+# Klassningen av libcurls fel prövas mot libcurls egna konstanter, så testerna
+# ser curl.h. Provservern i test_net_errors.cpp använder råa socketar, och på
+# Windows ligger de i ws2_32.
+if(HLAS_ENABLE_NET)
+    find_package(CURL REQUIRED)
+    target_link_libraries(HLas_tests PRIVATE CURL::libcurl)
+    if(WIN32)
+        target_link_libraries(HLas_tests PRIVATE ws2_32)
+    endif()
+endif()
 
 add_executable(HLas_bench bench_dem.cpp)
 target_link_libraries(HLas_bench PRIVATE HLas)

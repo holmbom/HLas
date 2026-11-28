@@ -1,6 +1,10 @@
 #ifdef HLAS_HAVE_NET
+// path_utf8.h FÖRST: curl.h drar in winsock2.h och därmed windows.h, och
+// path_utf8.h definierar NOMINMAX och WIN32_LEAN_AND_MEAN innan det händer.
+#include "path_utf8.h"
 #include "http_byte_source.h"
 #include "curl_plan.h"
+#include "curl_failure.h"
 #include <curl/curl.h>
 #include <cctype>
 #include <cstdio>
@@ -225,14 +229,14 @@ void HttpByteSource::close() {
     opened_ = false;
     requests_ = 0;
     fetched_ = 0;
-    last_error_.clear();
+    failure_ = SourceFailure{};
 }
 
-// Stänger men behåller felmeddelandet — annars förlorar varje misslyckad open()
+// Stänger men behåller felet — annars förlorar varje misslyckad open()
 // sin diagnostik i städningen och last_error() blir tom just när den behövs.
-void HttpByteSource::fail_close(std::string msg) {
+void HttpByteSource::fail_close(SourceFailure failure) {
     close();
-    last_error_ = std::move(msg);
+    failure_ = std::move(failure);
 }
 
 ErrorCode HttpByteSource::open(const char* url,
@@ -240,13 +244,13 @@ ErrorCode HttpByteSource::open(const char* url,
                                const NetworkSettings& settings) {
     close();
     if (!url || !*url) {
-        last_error_ = "empty URL";
+        failure_.message = "empty URL";
         return ErrorCode::FileNotFound;
     }
 
     const bool want_auth = username && *username;
     if (want_auth && std::strncmp(url, "https://", 8) != 0) {
-        last_error_ = "refusing to send credentials over a non-https URL";
+        failure_.message = "refusing to send credentials over a non-https URL";
         return ErrorCode::FileOpenFailed;
     }
 
@@ -254,7 +258,8 @@ ErrorCode HttpByteSource::open(const char* url,
 
     CURL* c = curl_easy_init();
     if (!c) {
-        last_error_ = "curl_easy_init failed";
+        failure_.net_error = static_cast<uint8_t>(NetError::Other);
+        failure_.message = "curl_easy_init failed";
         return ErrorCode::FileOpenFailed;
     }
     curl_ = c;
@@ -292,19 +297,14 @@ ErrorCode HttpByteSource::open(const char* url,
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, discard_cb);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, nullptr);
 
-    CURLcode rc = curl_easy_perform(c);
-    if (rc != CURLE_OK) {
-        fail_close(curl_easy_strerror(rc));
-        return ErrorCode::FileOpenFailed;
-    }
-
+    // Koden läses också när överföringen felade: med FAILONERROR ger servern
+    // 404 rc == CURLE_HTTP_RETURNED_ERROR, och koden är det anroparen behöver.
+    // Vad den betyder tillsammans med rc avgörs av transfer_failure().
+    const CURLcode rc = curl_easy_perform(c);
     long status = 0;
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
-    if (status != 206) {
-        char buf[128];
-        std::snprintf(buf, sizeof buf,
-                      "server ignored Range (HTTP %ld, expected 206)", status);
-        fail_close(buf);
+    if (rc != CURLE_OK || status != 206) {
+        fail_close(transfer_failure(rc, status));
         return ErrorCode::FileOpenFailed;
     }
 
@@ -312,11 +312,11 @@ ErrorCode HttpByteSource::open(const char* url,
     // svarade på det intervall vi bad om.
     uint64_t first = 0, last = 0, total = 0;
     if (!parse_content_range(header_value(c, "Content-Range"), first, last, total)) {
-        fail_close("missing or malformed Content-Range");
+        fail_close({206, 0, "missing or malformed Content-Range"});
         return ErrorCode::FileOpenFailed;
     }
     if (first != 0 || last != 0) {
-        fail_close("server returned a different range than requested");
+        fail_close({206, 0, "server returned a different range than requested"});
         return ErrorCode::FileOpenFailed;
     }
 
@@ -326,6 +326,9 @@ ErrorCode HttpByteSource::open(const char* url,
 }
 
 bool HttpByteSource::read(uint64_t offset, size_t len, uint8_t* dest) {
+    // Först av allt: ett fel från en tidigare läsning ska inte hänga kvar efter
+    // en som lyckas, och de tidiga returerna nedan är inga nätfel.
+    failure_ = SourceFailure{};
     if (!curl_ || !opened_ || !dest)
         return false;
     if (!range_ok(offset, len, total_))
@@ -350,19 +353,14 @@ bool HttpByteSource::read(uint64_t offset, size_t len, uint8_t* dest) {
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, write_cb);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &t);
 
-    CURLcode rc = curl_easy_perform(c);
+    const CURLcode rc = curl_easy_perform(c);
     ++requests_;
     curl_easy_setopt(c, CURLOPT_WRITEDATA, nullptr);   // t dör när vi återvänder
 
-    if (rc != CURLE_OK) {
-        last_error_ = curl_easy_strerror(rc);
-        return false;
-    }
-
     long status = 0;
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
-    if (status != 206) {
-        last_error_ = "server ignored Range";
+    if (rc != CURLE_OK || status != 206) {
+        failure_ = transfer_failure(rc, status);
         return false;
     }
 
@@ -372,19 +370,19 @@ bool HttpByteSource::read(uint64_t offset, size_t len, uint8_t* dest) {
     uint64_t got_first = 0, got_last = 0, got_total = 0;
     if (!parse_content_range(header_value(c, "Content-Range"),
                              got_first, got_last, got_total)) {
-        last_error_ = "missing or malformed Content-Range";
+        failure_ = {206, 0, "missing or malformed Content-Range"};
         return false;
     }
     if (got_first != want_first || got_last != want_last || got_total != total_) {
-        last_error_ = "server returned a different range than requested";
+        failure_ = {206, 0, "server returned a different range than requested"};
         return false;
     }
     if (t.excess) {
-        last_error_ = "server sent more data than the requested range";
+        failure_ = {206, 0, "server sent more data than the requested range"};
         return false;
     }
     if (t.got != len) {
-        last_error_ = "short read";
+        failure_ = {206, 0, "short read"};
         return false;
     }
 

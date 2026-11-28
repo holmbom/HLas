@@ -575,6 +575,44 @@ COPC-utskrift finns inte: den kräver att octreet byggs. Se TODO.md.
 - `get_classification_histogram(_polygon)` nollställer `counts[256]` först, så anroparens buffer aldrig lämnas oinitierad.
 - Trådsäkerhet: `last_error` är `mutable` och skrivs av const-metoder. Samtidiga anrop på *samma* Reader-instans från flera trådar är inte längre säkert; en Reader per tråd gäller.
 
+#### Varför en hämtning misslyckades — `last_http_status()` och `last_net_error()`
+
+`CopcReader` lämnar ut tre saker om ett fel över nätet, och de hör ihop: texten i
+`last_error()`, HTTP-koden i `last_http_status()` och klassen i `last_net_error()`
+(`NetError`: `Connect`, `Timeout`, `Tls`, `Other`). En anropare som hämtar ur många
+filer behöver dem för att välja nästa steg — stanna på 401 och 403, hoppa över filen
+på 404, vänta och försöka igen på 429, 5xx och på allt som saknar svar.
+
+- **Koden är 0 och klassen `None`** efter ett lyckat anrop, för en lokal fil, i ett bygge
+  utan nät, och när felet inte kom ur en begäran (tom URL, trasig data).
+- **Antingen kod eller klass, aldrig båda.** Svarade servern bär koden beskedet; annars
+  bär klassen det. En tidsgräns mitt i kroppen är `Timeout` med kod 0, trots att 206
+  redan hade kommit — "servern svarade" vore fel besked när åtgärden är "försök igen".
+- **En server som svarar utan fel men inte som begärt** ger sin verkliga kod: 200 när den
+  ignorerade Range, 206 när intervallet inte var det begärda.
+- **Ett nodfel bär källans text**: `could not read node: server returned HTTP 503`,
+  `could not read node: Timeout was reached`. Samma gäller fel medan indexet läses i
+  `open_url()`; `Status` är oförändrad där.
+- **Nollställs där `last_error()` nollställs** — `begin_call()`, `close()` och en lyckad
+  öppning.
+
+⛔ **Felet läses ur källan INNAN den lämnas tillbaka till poolen.** `ByteSource::last_failure()`
+hör till källan, inte till anropet, och en källa som lämnats tillbaka kan redan vara
+utlånad till en annan tråd som nollställer den med sin nästa läsning.
+
+Med `thread_count > 1` gäller **det första felet som registreras**, inte den första noden i
+ordning, och texten och koden kommer ur samma fel. Arbetstrådarna skriver aldrig i
+läsarens tillstånd: de lämnar felet i en låst behållare, och den anropande tråden för
+över det när alla trådar har återvänt.
+
+Klassningen ligger i `net_error_for()` och `transfer_failure()` i
+[src/net/curl_failure.h](src/net/curl_failure.h) — ett beslut över rena värden, som
+`make_curl_plan()`, och prövat på samma sätt i
+[test_net_settings.cpp](tests/test_net_settings.cpp). Hela vägen prövas i
+[test_net_errors.cpp](tests/test_net_errors.cpp) mot en HTTP-server som testet självt
+startar på loopback: felkoderna, en tyst server, en nekad port och TLS mot en okrypterad
+port, efter `open_url()` och efter läsningar med flera trådar.
+
 ## Nätverk och SSRF
 `CopcReader::open_url()` begränsar till http/https, även genom omdirigeringar, och följer
 högst fem hopp. Uppgifter för HTTP Basic skickas bara över https och följer inte med till
@@ -676,6 +714,16 @@ prövades aldrig end-to-end innan 1.1.4:s Windows-rättelse. Körningen ska läm
 MSYS2 UCRT64 har libcurl (8.22), och där bygger och går sviten. För MSVC finns
 inget libcurl på maskinen, så `src/net/` har inte kompilerats med MSVC.
 
+⛔ **`<curl/curl.h>` drar in `winsock2.h` och därmed `windows.h`.** Varje fil som
+inkluderar den tar därför `path_utf8.h` FÖRST, så att `NOMINMAX` och
+`WIN32_LEAN_AND_MEAN` är satta innan det händer. Testet som startar en egen server
+inkluderar `test_data.h` först av samma skäl, och länkar `ws2_32`.
+
+⚠️ **Proven mot den lokala servern** binder bara `127.0.0.1` — aldrig `localhost`, som
+kan pröva IPv6 först — och sätter `ProxyMode::None`, annars går de via en proxy i
+miljön. Provet för nekad uppkoppling kör med förvalda tidsgränser: Windows försöker om
+i ett par sekunder mot en stängd loopback-port, och med en kort tidsgräns blir svaret
+`Timeout` i stället för `Connect`. Serverns POSIX-gren är skriven blint.
 
 Sex fällor som Windows har och Linux inte. Alla sex fällde 1.1.4:s första tagg,
 och alla sex är lätta att återinföra:

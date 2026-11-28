@@ -2,8 +2,20 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 
 namespace HLas::detail {
+
+// Varför en läsning misslyckades, för källor som vet mer än false.
+//
+// Rena värden: core känner inget HTTP-bibliotek. `net_error` håller värdet av
+// det publika HLas::NetError — den som skriver det och den som läser det ser
+// båda den publika headern, så indelningen finns på ett enda ställe.
+struct SourceFailure {
+    long        http_status = 0;  // HTTP-svarets kod när ett svar ligger bakom felet
+    uint8_t     net_error   = 0;  // värdet av HLas::NetError, 0 = None
+    std::string message;          // källans egen text, tom om den saknar en
+};
 
 // Källa till råa byte ur en LAS/LAZ-fil, oavsett var den ligger.
 //
@@ -38,6 +50,14 @@ public:
     // Returnerar nullptr när källan inte kan klonas. Anroparen faller då
     // tillbaka på seriell körning i stället för att misslyckas.
     virtual std::unique_ptr<ByteSource> clone() const { return nullptr; }
+
+    // Varför den senaste read() som returnerade false gjorde det. Varje read()
+    // nollställer. Förvalet är tomt: en källa utan mer att säga ger samma
+    // felbesked som om metoden inte fanns.
+    //
+    // Värdet hör till källan och inte till anropet, så den som lånar en källa
+    // ur en pool måste läsa det INNAN källan lämnas tillbaka.
+    virtual SourceFailure last_failure() const { return {}; }
 
     // Intervallkontroll i subtraktionsform. `offset + len` kan wrappa i uint64_t
     // och då släppa igenom ett intervall som ligger långt utanför källan — det

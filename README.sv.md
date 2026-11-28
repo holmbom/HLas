@@ -297,6 +297,29 @@ Ett förvalt `NetworkSettings` ändrar ingenting. Observera att
 `ProxyMode::None` och `ProxyMode::System` är motsatser: `None` stänger av proxyn
 och ignorerar `http_proxy`/`https_proxy`, `System` låter dem läsas.
 
+### Fel över nätet
+
+När `open_url()` eller en läsning misslyckas säger `last_error()` vad som hände,
+och två värden till säger vad som är rätt att göra härnäst:
+
+```cpp
+if (c.open_url(url, user, pass) != HLas::Status::Ok) {
+    const long code = c.last_http_status();       // 0 = inget HTTP-svar
+    if (code == 401 || code == 403) {
+        // fel inloggning eller saknad behörighet: stanna, försök inte igen
+    } else if (code == 404 || code == 410) {
+        // filen finns inte: hoppa över den
+    } else if (code == 429 || code >= 500 ||
+               c.last_net_error() != HLas::NetError::None) {
+        // överlast, tillfälligt fel, uppkoppling, tidsgräns eller TLS:
+        // vänta och försök igen, gärna med färre uppkopplingar
+    }
+}
+```
+
+Samma värden gäller efter `read_*`, `read_*_streaming` och `generate_dem`, också
+med `thread_count > 1`. De är noll efter ett lyckat anrop och för en lokal fil.
+
 ### Cache
 
 En `.las` eller `.laz` kan ha en `.hlz`-cache bredvid sig med X, Y, Z och

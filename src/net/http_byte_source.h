@@ -66,10 +66,14 @@ public:
     // Mätvärden — hur mycket som faktiskt hämtats.
     uint64_t request_count() const { return requests_; }
     uint64_t bytes_fetched() const { return fetched_; }
-    const std::string& last_error() const { return last_error_; }
+    const std::string& last_error() const { return failure_.message; }
+
+    // Koden och klassen bakom det senaste felet, från open() eller read().
+    // Tom efter en lyckad read(). Se ByteSource::last_failure().
+    SourceFailure last_failure() const override { return failure_; }
 
 private:
-    void fail_close(std::string msg);
+    void fail_close(SourceFailure failure);
 
     void*       curl_ = nullptr;      // CURL*
     std::string url_;
@@ -77,7 +81,7 @@ private:
     bool        opened_   = false;
     uint64_t    requests_ = 0;
     uint64_t    fetched_  = 0;
-    std::string last_error_;
+    SourceFailure failure_;
     // Sparas för clone(). Uppgifterna ligger i klartext i minnet så länge
     // objektet lever, och kopieras till varje klon. std::string::clear()
     // garanterar inte att bytena skrivs över, så de kan ligga kvar i frigjord

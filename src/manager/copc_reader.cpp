@@ -50,16 +50,67 @@ struct CopcReader::Impl {
     // ett körningsfel. Beskedet kommer i stället från open_url().
     NetworkSettings             net_settings{};
     mutable std::string         last_error;
+    // HTTP-koden och nätfelsklassen bakom last_error. Följer den: nollställs där
+    // last_error nollställs och sätts bara genom fail().
+    mutable long                last_http_status = 0;
+    mutable NetError            last_net_error = NetError::None;
 
     // Varje punktdatafunktion börjar här, så att last_error() är tom efter ett
     // lyckat anrop och inte bär kvar ett fel från ett tidigare.
-    void begin_call() const { last_error.clear(); }
+    void begin_call() const {
+        last_error.clear();
+        last_http_status = 0;
+        last_net_error = NetError::None;
+    }
+
+    // Sätter felet: texten `what`, följd av källans egen text när den har någon
+    // ("what: källans text", eller bara källans text när `what` är tom), samt
+    // källans HTTP-kod och nätfelsklass.
+    //
+    // Skrivs bara från anropande tråden. Ett fel som uppstår på en arbetstråd
+    // samlas i en NodeFailure och förs hit först när trådarna är joinade.
+    void fail(const char* what, const detail::SourceFailure& f) const {
+        last_error = what;
+        if (!f.message.empty()) {
+            if (!last_error.empty()) last_error += ": ";
+            last_error += f.message;
+        }
+        last_http_status = f.http_status;
+        last_net_error = f.net_error > static_cast<uint8_t>(NetError::Other)
+                       ? NetError::Other : static_cast<NetError>(f.net_error);
+    }
+
+    // Det första felet från en läsning över flera trådar.
+    //
+    // Arbetstrådarna skriver hit i stället för i Impl själv: Impl rörs bara av
+    // den anropande tråden, efter att run_over_nodes har joinat trådarna. Första
+    // anropet vinner — det som först tar låset, inte den första noden i ordning —
+    // så koden och texten hör alltid till samma fel.
+    struct NodeFailure {
+        std::mutex m;
+        bool set = false;
+        detail::SourceFailure f;
+
+        void record(detail::SourceFailure&& x) {
+            std::lock_guard<std::mutex> lk(m);
+            if (set) return;
+            set = true;
+            f = std::move(x);
+        }
+    };
+
+    // Sätter felet efter en läsning där en nod inte gick att hämta eller packa
+    // upp. Gör ingenting om ingen nod felade.
+    void fail_node(const NodeFailure& nf) const {
+        if (nf.set) fail("could not read node", nf.f);
+    }
 
     // Gemensam öppningsstig oavsett var byten kommer ifrån. Det är hela poängen
     // med ByteSource: fil och nätverk skiljer sig bara i konstruktionen.
     Status open_source(std::unique_ptr<detail::ByteSource> src);
 
-    // Nollställer allt utom felmeddelandet. read_copc_index() fyller info och
+    // Nollställer allt utom felet — texten, koden och klassen.
+    // read_copc_index() fyller info och
     // nodes innan header och layout hunnit läsas, så ett fel därefter skulle
     // annars lämna node_count() och max_level() rapporterande för en läsare
     // vars open() misslyckades.
@@ -96,7 +147,7 @@ Status CopcReader::Impl::open_source(std::unique_ptr<detail::ByteSource> src) {
 #else
     detail::ErrorCode ec = detail::read_copc_index(*src, info, nodes);
     if (ec != detail::ErrorCode::Ok) {
-        last_error = detail::error_message(ec);
+        fail(detail::error_message(ec), src->last_failure());
         reset_keep_error();
         return to_status(ec);
     }
@@ -105,7 +156,7 @@ Status CopcReader::Impl::open_source(std::unique_ptr<detail::ByteSource> src) {
     // före punktdatan, så en läsning räcker.
     std::vector<uint8_t> head(parsed.offset_to_point_data ? parsed.offset_to_point_data : 4096);
     if (!src->read(0, 375, head.data())) {
-        last_error = "could not read header";
+        fail("could not read header", src->last_failure());
         reset_keep_error();
         return Status::CorruptFile;
     }
@@ -129,7 +180,7 @@ Status CopcReader::Impl::open_source(std::unique_ptr<detail::ByteSource> src) {
 
     head.resize(parsed.offset_to_point_data);
     if (!src->read(0, head.size(), head.data())) {
-        last_error = "could not read VLR block";
+        fail("could not read VLR block", src->last_failure());
         reset_keep_error();
         return Status::CorruptFile;
     }
@@ -138,14 +189,14 @@ Status CopcReader::Impl::open_source(std::unique_ptr<detail::ByteSource> src) {
     ec = detail::parse_vlrs(head.data(), head.size(),
                             parsed.header_size, parsed.num_vlrs, vlrs);
     if (ec != detail::ErrorCode::Ok) {
-        last_error = detail::error_message(ec);
+        fail(detail::error_message(ec), src->last_failure());
         reset_keep_error();
         return to_status(ec);
     }
 
     ec = laz.init_layout(parsed, vlrs);
     if (ec != detail::ErrorCode::Ok) {
-        last_error = detail::error_message(ec);
+        fail(detail::error_message(ec), src->last_failure());
         reset_keep_error();
         return to_status(ec);
     }
@@ -171,7 +222,7 @@ Status CopcReader::Impl::open_source(std::unique_ptr<detail::ByteSource> src) {
 
     source = std::move(src);
     is_open = true;
-    last_error.clear();
+    begin_call();
     return Status::Ok;
 #endif
 }
@@ -280,18 +331,26 @@ int run_over_nodes(const std::vector<detail::CopcEntry>& nodes,
 // Hämtar en nods byte genom poolen och packar upp den. Källan lånas bara under
 // hämtningen; uppackningen sker utanför så att en långsam avkodning inte
 // blockerar någon annans hämtning.
+//
+// Misslyckas hämtningen fylls `failure` med källans besked. Det måste göras
+// innan källan lämnas tillbaka: efter release() kan en annan tråd ha lånat den
+// och skrivit över felet. Ett fel som inte kom ur källan, som en trasig nod,
+// lämnar `failure` tom.
 detail::ErrorCode fetch_and_decompress(SourcePool& pool,
                                        const detail::LazReader& laz,
                                        const detail::CopcEntry& node,
                                        std::vector<uint8_t>& chunk,
-                                       std::vector<uint8_t>& out) {
+                                       std::vector<uint8_t>& out,
+                                       detail::SourceFailure& failure) {
     detail::ByteSource* src = pool.acquire();
     uint64_t off = 0, len = 0;
     detail::ErrorCode ec = detail::copc_node_range(node, src->size(), off, len);
     if (ec == detail::ErrorCode::Ok) {
         chunk.resize(static_cast<size_t>(len));
-        if (!src->read(off, chunk.size(), chunk.data()))
+        if (!src->read(off, chunk.size(), chunk.data())) {
             ec = detail::ErrorCode::ReadPastEnd;
+            failure = src->last_failure();
+        }
     }
     pool.release(src);
     if (ec != detail::ErrorCode::Ok)
@@ -330,7 +389,7 @@ uint64_t CopcReader::Impl::collect(const detail::CopcSelection& sel,
         return 0;
 
     std::atomic<uint64_t> out{0};
-    std::mutex err_mtx;
+    NodeFailure nf;
 
     SourcePool pool(*source, max_connections);
     run_over_nodes(sel.nodes, pool, thread_count,
@@ -339,9 +398,10 @@ uint64_t CopcReader::Impl::collect(const detail::CopcSelection& sel,
                 return false;
 
             std::vector<uint8_t> chunk, pts;
-            if (fetch_and_decompress(p, laz, e, chunk, pts) != detail::ErrorCode::Ok) {
-                std::lock_guard<std::mutex> lk(err_mtx);
-                last_error = "could not read node";
+            detail::SourceFailure failure;
+            if (fetch_and_decompress(p, laz, e, chunk, pts, failure)
+                    != detail::ErrorCode::Ok) {
+                nf.record(std::move(failure));
                 return false;
             }
 
@@ -389,6 +449,8 @@ uint64_t CopcReader::Impl::collect(const detail::CopcSelection& sel,
             return true;
         });
 
+    fail_node(nf);
+
     const uint64_t total = out.load(std::memory_order_relaxed);
     return total < cap ? total : cap;
 #endif
@@ -414,15 +476,17 @@ uint64_t CopcReader::Impl::stream(const detail::CopcSelection& sel,
     const uint8_t  view_format = parsed.point_format_id;
     std::atomic<uint64_t> delivered{0};
     std::atomic<bool>     aborted{false};
-    std::mutex sink_mtx, err_mtx;
+    std::mutex sink_mtx;
+    NodeFailure nf;
 
     SourcePool pool(*source, max_connections);
     run_over_nodes(sel.nodes, pool, thread_count,
         [&](const detail::CopcEntry& e, SourcePool& p) {
             std::vector<uint8_t> chunk, pts;
-            if (fetch_and_decompress(p, laz, e, chunk, pts) != detail::ErrorCode::Ok) {
-                std::lock_guard<std::mutex> lk(err_mtx);
-                last_error = "could not read node";
+            detail::SourceFailure failure;
+            if (fetch_and_decompress(p, laz, e, chunk, pts, failure)
+                    != detail::ErrorCode::Ok) {
+                nf.record(std::move(failure));
                 return false;
             }
 
@@ -473,6 +537,8 @@ uint64_t CopcReader::Impl::stream(const detail::CopcSelection& sel,
             return true;
         });
 
+    fail_node(nf);
+
     return delivered.load(std::memory_order_relaxed);
 #endif
 }
@@ -514,8 +580,11 @@ Status CopcReader::open_url(const char* url,
     auto src = std::make_unique<detail::HttpByteSource>();
     detail::ErrorCode ec = src->open(url, username, password, impl_->net_settings);
     if (ec != detail::ErrorCode::Ok) {
-        impl_->last_error = src->last_error().empty()
-                          ? detail::error_message(ec) : src->last_error();
+        // Källans egen text när den har en, annars bibliotekets för felkoden.
+        detail::SourceFailure f = src->last_failure();
+        if (f.message.empty())
+            f.message = detail::error_message(ec);
+        impl_->fail("", f);
         return to_status(ec);
     }
     return impl_->open_source(std::move(src));
@@ -542,7 +611,7 @@ void CopcReader::close() {
         impl_->parsed = detail::ParsedHeader{};
         impl_->pub_header = Header{};
         impl_->is_open = false;
-        impl_->last_error.clear();
+        impl_->begin_call();
         // max_connections är en inställning, inte tillstånd — den överlever close()
     }
 }
@@ -552,6 +621,14 @@ bool CopcReader::is_open() const { return impl_ && impl_->is_open; }
 const std::string& CopcReader::last_error() const {
     static const std::string empty;
     return impl_ ? impl_->last_error : empty;
+}
+
+long CopcReader::last_http_status() const {
+    return impl_ ? impl_->last_http_status : 0;
+}
+
+NetError CopcReader::last_net_error() const {
+    return impl_ ? impl_->last_net_error : NetError::None;
 }
 
 const Header& CopcReader::header() const {
@@ -751,16 +828,16 @@ DemResult CopcReader::generate_dem(const double* poly_x, const double* poly_y,
     // medan hämtningen skalar med rundturen, så vinsten finns i båda regimerna.
     // Rutnätet är delat, därför atomisk min-skrivning.
     const bool parallel = thread_count > 1;
-    std::mutex err_mtx;
+    Impl::NodeFailure nf;
 
     SourcePool pool(*impl_->source, impl_->max_connections);
     const int used = run_over_nodes(sel.nodes, pool, thread_count,
         [&](const detail::CopcEntry& e, SourcePool& p) {
             std::vector<uint8_t> chunk, pts;
-            if (fetch_and_decompress(p, impl_->laz, e, chunk, pts)
+            detail::SourceFailure failure;
+            if (fetch_and_decompress(p, impl_->laz, e, chunk, pts, failure)
                     != detail::ErrorCode::Ok) {
-                std::lock_guard<std::mutex> lk(err_mtx);
-                impl_->last_error = "could not read node";
+                nf.record(std::move(failure));
                 return false;
             }
             detail::PointSource ps{};
@@ -781,6 +858,8 @@ DemResult CopcReader::generate_dem(const double* poly_x, const double* poly_y,
             return true;
         });
     (void)used;
+
+    impl_->fail_node(nf);
 
     // Fyllnadspasset är rent CPU-arbete på rutnätet och parallelliseras internt.
     detail::dem_fill(grid, fill, thread_count);

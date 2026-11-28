@@ -13,6 +13,7 @@
 #include "HLas.h"
 #ifdef HLAS_HAVE_NET
 #include "curl_plan.h"
+#include "curl_failure.h"
 #endif
 
 #include <cstdio>
@@ -258,9 +259,114 @@ int test_net_settings() {
         CHECK(p.connect_timeout == 15 && p.transfer_timeout == 60);
     }
 
+    // ---- Vad ett misslyckat anrop BETYDER: kod, klass och text ----
+    //
+    // Samma uppdelning som planen ovan: klassningen är ett beslut över rena
+    // värden, så den prövas utan server. Att koden och klassen sedan når
+    // anroparen genom källan, poolen och trådarna prövas i test_net_errors.cpp.
+    {
+        using HLas::NetError;
+        using HLas::detail::net_error_for;
+        using HLas::detail::transfer_failure;
+        const auto none = static_cast<uint8_t>(NetError::None);
+        auto cls = [](NetError e) { return static_cast<uint8_t>(e); };
+
+        // Servern svarade med en felkod. libcurl säger CURLE_HTTP_RETURNED_ERROR
+        // med FAILONERROR, och koden är det anroparen vill åt — klassen är None.
+        {
+            const auto f = transfer_failure(CURLE_HTTP_RETURNED_ERROR, 404);
+            CHECK(f.http_status == 404);
+            CHECK(f.net_error == none);
+            CHECK(f.message == "server returned HTTP 404");
+        }
+        // Samma kod utan att libcurl sett det som fel: 401 släpps igenom av
+        // FAILONERROR när autentisering är inblandad.
+        {
+            const auto f = transfer_failure(CURLE_OK, 401);
+            CHECK(f.http_status == 401);
+            CHECK(f.net_error == none);
+            CHECK(f.message == "server returned HTTP 401");
+        }
+        // Servern svarade utan fel men inte som begärt: den VERKLIGA koden, och
+        // ingen nätklass. Gränsen mellan texterna går vid 400.
+        {
+            const auto f = transfer_failure(CURLE_OK, 200);
+            CHECK(f.http_status == 200);
+            CHECK(f.net_error == none);
+            CHECK(f.message == "server ignored Range (HTTP 200, expected 206)");
+
+            const auto g = transfer_failure(CURLE_OK, 302);
+            CHECK(g.http_status == 302);
+            CHECK(g.message == "server ignored Range (HTTP 302, expected 206)");
+
+            CHECK(transfer_failure(CURLE_OK, 399).message ==
+                  "server ignored Range (HTTP 399, expected 206)");
+            CHECK(transfer_failure(CURLE_OK, 400).message == "server returned HTTP 400");
+        }
+        // Ett fel mitt i kroppen: koden hade redan hunnit bli 206, och den får
+        // INTE lämnas ut — anroparen hade läst "servern svarade".
+        {
+            const auto f = transfer_failure(CURLE_OPERATION_TIMEDOUT, 206);
+            CHECK(f.http_status == 0);
+            CHECK(f.net_error == cls(NetError::Timeout));
+            CHECK(!f.message.empty());
+            CHECK(f.message == curl_easy_strerror(CURLE_OPERATION_TIMEDOUT));
+
+            const auto g = transfer_failure(CURLE_RECV_ERROR, 206);
+            CHECK(g.http_status == 0);
+            CHECK(g.net_error == cls(NetError::Connect));
+
+            const auto h = transfer_failure(CURLE_COULDNT_CONNECT, 0);
+            CHECK(h.http_status == 0);
+            CHECK(h.net_error == cls(NetError::Connect));
+            CHECK(!h.message.empty());
+
+            const auto t = transfer_failure(CURLE_SSL_CONNECT_ERROR, 0);
+            CHECK(t.http_status == 0);
+            CHECK(t.net_error == cls(NetError::Tls));
+        }
+        // "Svarade med fel" utan någon kod har ingenting att lämna ut.
+        {
+            const auto f = transfer_failure(CURLE_HTTP_RETURNED_ERROR, 0);
+            CHECK(f.http_status == 0);
+            CHECK(f.net_error == cls(NetError::Other));
+            CHECK(!f.message.empty());
+
+            const auto g = transfer_failure(CURLE_OK, 0);
+            CHECK(g.http_status == 0);
+            CHECK(g.net_error == cls(NetError::Other));
+            CHECK(!g.message.empty());
+        }
+
+        // Klassningen, rad för rad.
+        for (CURLcode rc : { CURLE_COULDNT_RESOLVE_PROXY, CURLE_COULDNT_RESOLVE_HOST,
+                             CURLE_COULDNT_CONNECT, CURLE_GOT_NOTHING, CURLE_SEND_ERROR,
+                             CURLE_RECV_ERROR, CURLE_PARTIAL_FILE })
+            CHECK(net_error_for(rc) == NetError::Connect);
+
+        CHECK(net_error_for(CURLE_OPERATION_TIMEDOUT) == NetError::Timeout);
+
+        for (CURLcode rc : { CURLE_SSL_CONNECT_ERROR, CURLE_SSL_ENGINE_NOTFOUND,
+                             CURLE_SSL_ENGINE_SETFAILED, CURLE_SSL_CERTPROBLEM,
+                             CURLE_SSL_CIPHER, CURLE_PEER_FAILED_VERIFICATION,
+                             CURLE_USE_SSL_FAILED, CURLE_SSL_ENGINE_INITFAILED,
+                             CURLE_SSL_CACERT_BADFILE, CURLE_SSL_SHUTDOWN_FAILED,
+                             CURLE_SSL_CRL_BADFILE, CURLE_SSL_ISSUER_ERROR,
+                             CURLE_SSL_PINNEDPUBKEYNOTMATCH, CURLE_SSL_INVALIDCERTSTATUS,
+                             CURLE_SSL_CLIENTCERT })
+            CHECK(net_error_for(rc) == NetError::Tls);
+
+        // Allt annat är Other — också det som liknar ett nätfel men inte är ett.
+        for (CURLcode rc : { CURLE_TOO_MANY_REDIRECTS, CURLE_UNSUPPORTED_PROTOCOL,
+                             CURLE_URL_MALFORMAT, CURLE_WRITE_ERROR,
+                             CURLE_HTTP_RETURNED_ERROR, CURLE_OUT_OF_MEMORY })
+            CHECK(net_error_for(rc) == NetError::Other);
+    }
+
     if (fails == 0)
         printf("  OK — planen för proxyns tre lägen, verify-paret, härledd"
-               " proxy-TLS, skalade timeouts och maskningen\n");
+               " proxy-TLS, skalade timeouts, maskningen och klassningen av"
+               " misslyckade överföringar\n");
 #endif
     return fails;
 }

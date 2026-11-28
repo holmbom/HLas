@@ -8,8 +8,8 @@
 
 #define HLAS_VERSION_MAJOR 1
 #define HLAS_VERSION_MINOR 1
-#define HLAS_VERSION_PATCH 5
-#define HLAS_VERSION_STRING "1.1.5"
+#define HLAS_VERSION_PATCH 6
+#define HLAS_VERSION_STRING "1.1.6"
 
 namespace HLas {
 
@@ -735,6 +735,21 @@ struct NetworkSettings {
     std::string user_agent;
 };
 
+// Varför en hämtning över nätet misslyckades när det inte fanns något HTTP-svar.
+//
+// En egen grov indelning: den publika headern känner inte HTTP-lagret, och en
+// anropare behöver bara veta vad den ska göra härnäst. Connect, Timeout och Tls
+// är i regel värda ett nytt försök senare; ett HTTP-svar med felkod läses i
+// stället ur `CopcReader::last_http_status()`.
+enum class NetError : uint8_t {
+    None    = 0,  // anropet lyckades, servern svarade med en kod, eller felet
+                  // var inte nätets
+    Connect = 1,  // namnuppslag, nekad uppkoppling, eller förbindelsen bröts
+    Timeout = 2,  // tidsgränsen för uppkoppling eller läsning nåddes
+    Tls     = 3,  // TLS-handskakning, certifikat eller CA-lager
+    Other   = 4,  // annat fel i HTTP-lagret, t.ex. för många omdirigeringar
+};
+
 // Trådsäkerhet: en instans per tråd, precis som Reader.
 class CopcReader {
 public:
@@ -790,6 +805,26 @@ public:
     void close();
     bool is_open() const;
     const std::string& last_error() const;
+
+    // HTTP-koden bakom det senaste felet: 401, 403, 404, 429, 503 och så
+    // vidare. Sätts av open_url() och av varje läsning (read_*, read_*_streaming,
+    // generate_dem), också när felet uppstod på en annan tråd med
+    // thread_count > 1. Vid flera fel i samma läsning gäller det första, och
+    // last_error() bär då samma fels text.
+    //
+    // 0 när det inte fanns något HTTP-svar — se last_net_error() — och när
+    // senaste anropet lyckades. Också 0 för en lokal fil, i ett bygge utan
+    // HLAS_ENABLE_NET, och när felet inte kom ur en begäran (tom URL, trasig
+    // data). Nollställs där last_error() nollställs.
+    //
+    // Koden är den slutliga serverns, efter omdirigeringar. En server som
+    // svarar utan fel men inte som begärt ger sin verkliga kod: 200 när den
+    // ignorerade Range, 206 när intervallet inte var det begärda.
+    long     last_http_status() const;
+
+    // Varför det senaste felet saknade HTTP-svar. None när last_http_status()
+    // bär en kod, när anropet lyckades och när felet inte var nätets.
+    NetError last_net_error() const;
 
     const Header& header() const;
 

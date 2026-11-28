@@ -2,7 +2,25 @@
 
 Avklarat arbete. Öppna punkter ligger i [TODO.md](../TODO.md).
 
-## Nästa
+## 1.1.6
+
+### CopcReader säger varför en hämtning misslyckades
+
+- `CopcReader::last_http_status()` ger HTTP-koden bakom det senaste felet, och
+  `CopcReader::last_net_error()` ger klassen när det inte fanns något svar:
+  `NetError::Connect`, `Timeout`, `Tls` eller `Other`. Sätts av `open_url()` och
+  av varje läsning, också när felet uppstod på en annan tråd med
+  `thread_count > 1`. Båda är noll efter ett lyckat anrop, för en lokal fil och
+  i ett bygge utan nät.
+- Ett nodfel bär källans text: `could not read node: server returned HTTP 503`
+  i stället för bara `could not read node`. Samma gäller fel medan indexet läses
+  i `open_url()`.
+- **Ändrad text:** ett HTTP-fel ger `server returned HTTP 404` i `last_error()`
+  i stället för HTTP-lagrets generiska text. `Status`-värdena är oförändrade.
+- Vid flera fel i samma läsning gäller det första som registreras, och texten
+  och koden kommer ur samma fel.
+- Klassningen ligger som ett beslut i `src/net/curl_failure.h` och prövas utan
+  nät. Hela vägen prövas mot en HTTP-server som testet startar på loopback.
 
 ### Färdigbyggda bibliotek på varje release
 
