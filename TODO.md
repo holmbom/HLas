@@ -3,6 +3,30 @@
 Avklarat arbete ligger i [doc/CHANGELOG.md](doc/CHANGELOG.md).
 Utredningar som ännu inte blivit kod ligger i [doc/plans/](doc/plans/).
 
+## 1.2.0
+
+### Vågformsformaten — punktformat 4, 5, 9 och 10 komprimerade
+
+Ny funktionalitet, inte en rättelse: komprimerade filer i de fyra formaten har
+aldrig gått att läsa eller skriva. De ger `LazNotSupported`, och okomprimerade
+LAS-filer i samma format läses som vanligt.
+
+- [ ] **Avkodare och kodare för vågformspaketet**, 29 byte per punkt, i dess två
+      kodningar: `Wavepacket13` för punktformat 4 och 5 (en ström, som Point10)
+      och `Wavepacket14` för 9 och 10 (ett eget lager, som RGB14, med samma
+      kanalbyte och samma skillnad mellan itemversion 3 och 4).
+- [ ] **Facit finns.** Referensimplementationen stöder alla fyra formaten, så
+      gyllene vektorer går att ta fram på samma sätt som för extra byte. En
+      publik fil i punktformat 10 finns också:
+      `curl -L -o las/wave-f10.laz https://raw.githubusercontent.com/laspy/laspy/master/tests/data/fullwave.laz`
+      (10 750 punkter, postlängd 67, items Point14, RGBNIR14 och Wavepacket14 i
+      version 3).
+- [ ] **Vad FULL ska föra över är inte bestämt.** Paketet i punktposten pekar ut
+      själva vågformsdatan, som ligger i en EVLR i filen eller i en `.wdp`-fil
+      bredvid, och tolkas med deskriptorer i egna VLR:er. En fil som bara bär
+      punktposterna pekar på data som inte finns. Frågan är särskilt öppen när
+      ett URVAL av punkterna skrivs.
+
 ## 1.1.6
 
 ### Octree över utbredningen — det som inte provades före 1.1.5
@@ -130,11 +154,6 @@ proxyfelet på en fil med fler än två klasser.
 
 ## Buggar
 
-- [ ] **Komprimerade filer i punktformat 4, 5, 9 och 10 går inte att läsa.**
-      Vågformspaketet (Wavepacket13 och Wavepacket14) har ingen avkodare, och
-      filerna ger `LazNotSupported`. Det går att bygga: referensimplementationen
-      stöder dem, och en publik fil i punktformat 10 finns att pröva mot. Både
-      läsning och skrivning.
 - [ ] **Itemversion 1 är inte prövad mot en riktig gammal fil.** Avkodarna är
       prövade mot chunkar från referensens version 1-kodare, genom läsarens
       hela väg — men ingen fil skriven på den tiden har funnits att läsa.
@@ -193,8 +212,8 @@ ingen cache alls. Rättat i 1.1.4. Se [doc/CHANGELOG.md](doc/CHANGELOG.md).)*
 
 ## Medvetet uppskjutet
 
-**Punktformat 4, 5, 9 och 10 kan varken läsas eller skrivas komprimerade** — se
-Buggar ovan, det ska göras.
+**Punktformat 4, 5, 9 och 10 kan varken läsas eller skrivas komprimerade** — planerat
+till 1.2.0, se överst.
 
 | codec | krävs av | avkodare | kodare |
 |---|---|---|---|
