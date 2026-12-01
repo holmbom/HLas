@@ -2,6 +2,39 @@
 
 Avklarat arbete. Öppna punkter ligger i [TODO.md](../TODO.md).
 
+## 1.2.0
+
+### Skriva klasser i cachen
+
+- `Reader::get_xyzc_polygon()` har en ny sista parameter, `uint64_t* out_id =
+  nullptr`: punktens index i läsaren, samma index som `get_xyz(i)` och
+  `get_classification(i)` tar. Den skrivs under samma tak som de övriga utdata.
+- `Reader::set_classification(id, cls, n)` skriver en ny klass per punkt i
+  cachen och uppdaterar headerns histogram. Det fungerar medan cachen är öppen,
+  här och i andra läsare, och alla ser de nya klasserna direkt utan att öppnas
+  om. Källfilen rörs inte, och `BuildSidecar()` skriver över omklassningen.
+- Alla id kontrolleras innan något skrivs. Ett id utanför läsaren, nollpekare och
+  en läsare utan cache ger den nya `Status::InvalidArgument`, och ingenting är
+  skrivet. En cache som inte går att öppna för skrivning ger `FileOpenFailed`
+  med texten i `last_error()`.
+- `Reader::uses_sidecar()` säger om läsaren är cache-backad. Ett id ur en
+  cache-backad läsare gäller i en annan bara om också den är cache-backad på samma
+  cache.
+- `.hlz`-formatet är oförändrat. Det som skrivs är klassbitarna och histogrammet,
+  på sina platser, och cachen hör till källan även efteråt.
+- Cachens läsare mappar filen med delad skrivning (`FILE_SHARE_WRITE`,
+  `MAP_SHARED`); källfilerna öppnas som förut. Den delade och den skrivbara
+  mappningen på POSIX är skrivna blint, se TODO.md.
+- Efter en omklassning kan cachen för en källa i punktformat 0–5 bära klasser
+  över 31. `Cache::Off` visar källans maskade klass.
+- Anroparen ansvarar för att inga andra trådar frågar cachen under ett anrop, att
+  två skrivare inte är igång samtidigt och att ingen `BuildSidecar()` körs medan
+  läsare som ska skriva är öppna. Det finns inget skydd mot avbrott.
+- Nya prov: `tests/test_reclassify.cpp`, omklassning av varje punkt i
+  `tests/test_sidecar_lite.cpp`, lägena i `tests/test_file_io.cpp` och klass 40
+  för punktformat 3 i `tests/test_sidecar.cpp`. Farten mäts i
+  `tests/bench_reclassify.cpp`.
+
 ## 1.1.7
 
 ### FULL bevarar extra byte, och punktformat 8

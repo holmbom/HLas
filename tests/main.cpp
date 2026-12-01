@@ -10,6 +10,7 @@ int test_reader();
 int test_integration();
 int test_sidecar();
 int test_sidecar_lite();
+int test_reclassify();
 int test_copc();
 int test_copc_root_extent();
 int test_copc_reader();
@@ -61,6 +62,7 @@ int main() {
     fails += test_laz_encoder();
     fails += test_integration();
     fails += test_sidecar_lite();
+    fails += test_reclassify();
     fails += test_sidecar();
 
     if (fails == 0)

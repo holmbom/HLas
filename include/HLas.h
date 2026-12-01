@@ -7,9 +7,9 @@
 #include <vector>
 
 #define HLAS_VERSION_MAJOR 1
-#define HLAS_VERSION_MINOR 1
-#define HLAS_VERSION_PATCH 7
-#define HLAS_VERSION_STRING "1.1.7"
+#define HLAS_VERSION_MINOR 2
+#define HLAS_VERSION_PATCH 0
+#define HLAS_VERSION_STRING "1.2.0"
 
 namespace HLas {
 
@@ -30,6 +30,7 @@ enum class Status : uint8_t {
     InvalidPointRecordLength,
     CorruptFile,
     LazNotSupported,
+    InvalidArgument,
 };
 
 const char* status_message(Status s);
@@ -194,6 +195,8 @@ public:
     //
     // Hela biblioteket maskar likadant — get_classification(), accepted[256],
     // histogrammen, DEM och sidecar-skrivningen — så det finns inte två svar.
+    // Undantaget är en cache som klassats om med `Reader::set_classification`:
+    // dess klasser finns bara i cachen.
     uint8_t classification(uint64_t i) const {
         const uint8_t* p = record(i);
         if (!p || off_class_ == kNone) return 0;
@@ -486,7 +489,10 @@ enum class Cache : uint8_t {
 // cacha dina COPC-filer: låt bli att anropa den för dem.
 //
 // Skrivs atomiskt: temporärfil plus rename, så en avbruten körning aldrig lämnar
-// en halv cache som ser hel ut. Finns en cache redan ersätts den.
+// en halv cache som ser hel ut. Finns en cache redan ersätts den — och med den
+// varje omklassning som `Reader::set_classification()` gjort i den, eftersom
+// klasserna läses ur källan på nytt. Id:na ur den gamla cachen gäller inte i
+// den nya.
 //
 // Kostar en full uppackning av källan plus en spatial sortering — sekunder till
 // tiotals sekunder. Det är hela poängen med att den inte längre sker som en
@@ -512,6 +518,14 @@ public:
     Status open(const char* path, Cache cache = Cache::Off);
     void close();
     bool is_open() const;
+
+    // Sant när läsaren är cache-backad: `open()` med `Fast` eller `Smart` tog
+    // en cache som hör till filen. Falskt med `Cache::Off`, efter ett tyst
+    // återfall till källan, för en stängd läsare och för en flyttad-från.
+    // Ett id ur en cache-backad läsare gäller i en annan läsare bara om också
+    // den är cache-backad på samma cache — en läsare som tyst föll tillbaka på
+    // källan har källans index, och de pekar på andra punkter.
+    bool uses_sidecar() const;
 
     // Message for the most recent failure, empty when the last call succeeded.
     // Set by open() and by every point-data function.
@@ -587,7 +601,13 @@ public:
                                // indexet i stället: samma andel, men urvalet
                                // följer filens ordning och blir inte spatialt
                                // jämnt.
-                               const uint8_t* stride = nullptr) const;
+                               const uint8_t* stride = nullptr,
+                               // Punktens id: dess index i DEN HÄR läsaren,
+                               // samma index som get_xyz(i) och
+                               // get_classification(i) tar. Med en cache är det
+                               // en position i cachen, och det gäller tills
+                               // cachen byggs om. nullptr = inga id.
+                               uint64_t* out_id = nullptr) const;
 
     // Histogram — count points per classification (0-255)
     Status get_classification_histogram(uint64_t counts[256]) const;
@@ -595,6 +615,22 @@ public:
                                                 const double* poly_x,
                                                 const double* poly_y,
                                                 uint32_t num_verts) const;
+
+    // Skriver en ny klass per punkt i CACHEN: `cls[k]` till punkten `id[k]`,
+    // där id kommer ur `get_xyzc_polygon(..., out_id)`. Headerns histogram
+    // följer med. Fungerar medan cachen är öppen, här och i andra läsare, och
+    // alla ser de nya klasserna direkt utan att öppnas om.
+    //
+    // ⛔ Bara cachen ändras — källfilen rörs inte, och `BuildSidecar()` skriver
+    // över omklassningen. En läsare utan cache ger `InvalidArgument`, liksom
+    // ett id >= antalet punkter; då skrivs ingenting.
+    //
+    // Anroparen ansvarar för hur det används: inga frågor mot cachen från andra
+    // trådar under anropet, inga två skrivare samtidigt, och ingen
+    // `BuildSidecar()` medan läsare som ska skriva är öppna. Ett avbrott mitt i
+    // en skrivning kan lämna histogrammet fel; `BuildSidecar()` ger då en ren
+    // cache.
+    Status set_classification(const uint64_t* id, const uint8_t* cls, uint64_t n);
 
     // DEM generation
     // accepted[256] = which classifications to include (nullptr = all)

@@ -22,6 +22,7 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <vector>
 
 // För utf8_to_wide/wide_to_utf8/remove_utf8 nedan. Headern definierar NOMINMAX
 // innan den drar in windows.h, så std::min och std::max överlever den här
@@ -94,6 +95,28 @@ inline std::FILE* fopen_utf8(const std::string& path, const char* mode) {
 
 inline bool remove_utf8(const std::string& path) {
     return HLas::detail::remove_utf8(path);
+}
+
+// Hela filen till `out`. False om den inte gick att öppna eller läsa; en tom fil
+// ger true och en tom vektor.
+inline bool read_file(const std::string& path, std::vector<uint8_t>& out) {
+    out.clear();
+    std::FILE* f = fopen_utf8(path, "rb");
+    if (!f) return false;
+    std::vector<uint8_t> blk(1u << 16);
+    size_t got;
+    while ((got = std::fread(blk.data(), 1, blk.size(), f)) > 0)
+        out.insert(out.end(), blk.begin(), blk.begin() + static_cast<std::ptrdiff_t>(got));
+    const bool ok = std::ferror(f) == 0;
+    std::fclose(f);
+    return ok;
+}
+
+// Samma sak som ett värde, för jämförelser. Tom vid fel.
+inline std::vector<uint8_t> read_file(const std::string& path) {
+    std::vector<uint8_t> v;
+    if (!read_file(path, v)) v.clear();
+    return v;
 }
 
 // ifstream med en wchar_t*-sökväg är en utökning som både MSVC och libstdc++ på

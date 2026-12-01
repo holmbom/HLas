@@ -52,6 +52,26 @@ inline uint64_t bitread(const uint8_t* p, uint64_t bitpos, int bits) {
     return (w >> (bitpos & 7)) & ((1ull << bits) - 1);
 }
 
+// Skriver åtta bitar på `bitpos` — en punkts klass — och lämnar allt omkring
+// orört. Klassen börjar på bit `s` i `q[0]` och fortsätter i de `s` lägsta
+// bitarna av `q[1]`; de övriga bitarna i båda byten hör till grannarna och
+// skrivs tillbaka som de var. `q[1]` rörs bara när klassen inte börjar på en
+// bytegräns, och då finns byten: i nästa punkt eller i slacken efter datan.
+inline void bitwrite8(uint8_t* p, uint64_t bitpos, uint8_t v) {
+    uint8_t* q = p + (bitpos >> 3);
+    const unsigned s = unsigned(bitpos & 7);
+    const unsigned keep0 = (1u << s) - 1u;                  // bitarna före klassen
+    q[0] = uint8_t((q[0] & keep0) | ((unsigned(v) << s) & 0xFFu));
+    if (s != 0)
+        q[1] = uint8_t((q[1] & ~keep0 & 0xFFu) | (unsigned(v) >> (8u - s)));
+}
+
+// Bitpositionen för klassen i punkt `k` av cellen: efter x, y och z.
+inline uint64_t class_bitpos(const SidecarReader::Cell& c, uint32_t k) {
+    const uint64_t stride = uint64_t(c.bx) + c.by + c.bz + 8;
+    return c.bitpos + uint64_t(k) * stride + c.bx + c.by + c.bz;
+}
+
 // ---- Sökvägar ---------------------------------------------------------------
 
 std::string sidecar_path_for(const char* source_path) {
@@ -398,7 +418,9 @@ ErrorCode SidecarReader::open(const char* path, const SidecarHeader& expect) {
 
 ErrorCode SidecarReader::open_impl(const char* path, const SidecarHeader& expect) {
     close();
-    ErrorCode ec = file_.open(path);
+    // SharedRead: en skrivare får öppna cachen samtidigt, och det den skriver
+    // syns här utan att filen öppnas om. Se set_classes().
+    ErrorCode ec = file_.open(path, MapMode::SharedRead);
     if (ec != ErrorCode::Ok) return ec;
 
     const uint8_t* p = file_.data();
@@ -574,11 +596,13 @@ ErrorCode SidecarReader::open_impl(const char* path, const SidecarHeader& expect
             sum += get<uint32_t>(reinterpret_cast<const uint8_t*>(hist_ + i));
         if (sum != h_.point_count) { close(); return ErrorCode::InvalidHeaderSize; }
     }
+    path_ = path;
     return ErrorCode::Ok;
 }
 
 void SidecarReader::close() {
     file_.close();
+    path_.clear();
     h_ = SidecarHeader{};
     hist_ = nullptr; row_start_ = nullptr; cell_x_ = nullptr;
     cell_off_ = nullptr; cell_mnz_ = nullptr; cell_bz_ = nullptr; data_ = nullptr;
@@ -647,9 +671,74 @@ uint64_t SidecarReader::cell_of_point(uint64_t i) const {
 }
 
 uint8_t SidecarReader::class_in_cell(const Cell& c, uint32_t k) const {
-    const int stride = int(c.bx) + c.by + c.bz + 8;
-    const uint64_t at = c.bitpos + uint64_t(k) * uint64_t(stride);
-    return uint8_t(bitread(data_, at + c.bx + c.by + c.bz, 8));
+    return uint8_t(bitread(data_, class_bitpos(c, k), 8));
+}
+
+ErrorCode SidecarReader::set_classes(const uint64_t* id, const uint8_t* cls,
+                                     uint64_t n) {
+    if (!is_open() || path_.empty()) return ErrorCode::FileOpenFailed;
+    if (n == 0) return ErrorCode::Ok;
+    if (!id || !cls) return ErrorCode::FileOpenFailed;
+
+    // Sökvägens konvertering allokerar; minnesbrist blir en felkod, som i
+    // resten av modulen.
+    try {
+        // En andra mappning av SAMMA fil, skrivbar. Läsarens egen (SharedRead)
+        // ser det som skrivs här utan att öppnas om.
+        MappedFile w;
+        const ErrorCode ec = w.open(path_.c_str(), MapMode::Write);
+        if (ec != ErrorCode::Ok) return ec;
+        // ⛔ Samma fil som läsaren har mappad, inte bara samma storlek. En
+        // ombyggnad ur samma källa ger en fil av exakt samma storlek, men id:na
+        // och cellernas bitpositioner hör till läsarens fil — att skriva i den
+        // nya hade gett fel punkter, eller förstörda koordinater om layouten
+        // ändrats.
+        if (w.size() != file_.size() || !w.same_file(file_))
+            return ErrorCode::InvalidSignature;
+        uint8_t* const wbase = w.writable_data();
+        if (!wbase) return ErrorCode::MmapFailed;
+        uint8_t* const wdata = wbase + (data_ - file_.data());
+        uint8_t* const whist = wbase + HLZ_HIST_OFFSET;
+
+        // Cellstrukturen läses ur läsarens egna tabeller — en omklassning rör
+        // den aldrig. Cellen slås upp bara när id:t lämnar den nuvarande, så
+        // stigande id ur en polygonfråga kostar inga sökningar. Godtycklig
+        // ordning ger samma resultat, bara långsammare.
+        int64_t delta[256] = {};
+        uint64_t ci = h_.cell_count;
+        Cell c{};
+        ErrorCode result = ErrorCode::Ok;
+        for (uint64_t k = 0; k < n; ++k) {
+            const uint64_t i = id[k];
+            if (ci >= h_.cell_count || i < c.first || i - c.first >= c.n) {
+                ci = cell_of_point(i);
+                // Anroparen har kontrollerat id:na; det här är ett bälte, och
+                // histogrammet nedan får ändå det som redan skrivits.
+                if (ci >= h_.cell_count) { result = ErrorCode::ReadPastEnd; break; }
+                c = cell(ci);
+            }
+            // Den gamla klassen läses om för varje id, så en dubblett får rätt
+            // delta: den sista vinner.
+            const uint64_t at = class_bitpos(c, uint32_t(i - c.first));
+            const uint8_t old = uint8_t(bitread(wdata, at, 8));
+            const uint8_t nw  = cls[k];
+            if (old == nw) continue;
+            bitwrite8(wdata, at, nw);
+            --delta[old];
+            ++delta[nw];
+        }
+
+        // Histogrammet på sin plats i headern. Ingen spolning: operativsystemet
+        // skriver tillbaka sidorna.
+        for (int k = 0; k < 256; ++k) {
+            if (delta[k] == 0) continue;
+            uint8_t* const at = whist + size_t(k) * 4;
+            put<uint32_t>(at, uint32_t(int64_t(get<uint32_t>(at)) + delta[k]));
+        }
+        return result;
+    } catch (const std::bad_alloc&) {
+        return ErrorCode::FileOpenFailed;
+    }
 }
 
 bool SidecarReader::point(uint64_t i, int32_t& x, int32_t& y, int32_t& z,

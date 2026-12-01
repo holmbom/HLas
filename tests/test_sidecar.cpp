@@ -685,6 +685,41 @@ int test_sidecar() {
             CHECK(b.get_classification_histogram(hb) == HLas::Status::Ok);
             CHECK(std::memcmp(ha, hb, sizeof ha) == 0);
 
+            // Omklassning till klass 40. Punktformat 3 har bara fem bitar för
+            // klassen, så 40 finns BARA i cachen — källan rörs inte, och
+            // Cache::Off ger källans maskade klass som förut.
+            {
+                CHECK(ha[40] == 0);
+                const uint64_t n = b.header().point_count;
+                std::vector<uint64_t> ids;
+                for (uint64_t i = 0; i < n; i += 1000) ids.push_back(i);
+                std::vector<uint8_t> cls(ids.size(), 40);
+                uint64_t moved[256] = {};
+                for (uint64_t id : ids) ++moved[b.get_classification(id)];
+                CHECK(b.set_classification(ids.data(), cls.data(), ids.size())
+                      == HLas::Status::Ok);
+
+                uint64_t hc[256] = {};
+                CHECK(b.get_classification_histogram(hc) == HLas::Status::Ok);
+                CHECK(hc[40] == ids.size());
+                for (int c = 0; c < 256; ++c)
+                    if (c != 40) CHECK(hc[c] == hb[c] - moved[c]);
+                uint64_t wrong = 0;
+                for (uint64_t id : ids) if (b.get_classification(id) != 40) ++wrong;
+                CHECK(wrong == 0);
+
+                // Källan: samma histogram som före omklassningen, i en läsare
+                // som var öppen under den och i en som öppnas efteråt.
+                uint64_t hs[256] = {};
+                CHECK(a.get_classification_histogram(hs) == HLas::Status::Ok);
+                CHECK(std::memcmp(ha, hs, sizeof ha) == 0);
+                HLas::Reader fresh;
+                CHECK(fresh.open(lc.c_str(), HLas::Cache::Off) == HLas::Status::Ok);
+                CHECK(fresh.get_classification_histogram(hs) == HLas::Status::Ok);
+                CHECK(std::memcmp(ha, hs, sizeof ha) == 0);
+                printf("  omklassning till 40 i cachen för punktformat 3; källan orörd\n");
+            }
+
             printf("  en .las får cache, och beter sig som en .laz:s\n");
             testdata::remove_utf8(lcc);
             testdata::remove_utf8(lc);

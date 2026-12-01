@@ -35,21 +35,6 @@ bool get_at(const std::vector<uint8_t>& b, uint64_t off, T& out) {
     return true;
 }
 
-// Hela filen till `out`. False om den inte gick att öppna eller läsa; en tom fil
-// ger true och en tom vektor.
-inline bool read_file(const std::string& path, std::vector<uint8_t>& out) {
-    out.clear();
-    std::FILE* f = fopen_utf8(path, "rb");
-    if (!f) return false;
-    std::vector<uint8_t> blk(1u << 16);
-    size_t got;
-    while ((got = std::fread(blk.data(), 1, blk.size(), f)) > 0)
-        out.insert(out.end(), blk.begin(), blk.begin() + static_cast<std::ptrdiff_t>(got));
-    const bool ok = std::ferror(f) == 0;
-    std::fclose(f);
-    return ok;
-}
-
 // Den enda chunken i en LAZ-fil med chunk-tabell: från punktdatan + 8
 // (chunk-tabellens position) fram till chunk-tabellen. False om filen inte
 // har precis en chunk eller om tabellen inte går ihop med filen.

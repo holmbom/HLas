@@ -20,6 +20,7 @@ add_executable(HLas_tests
     test_integration.cpp
     test_sidecar.cpp
     test_sidecar_lite.cpp
+    test_reclassify.cpp
 )
 target_link_libraries(HLas_tests PRIVATE HLas)
 
@@ -62,6 +63,7 @@ target_link_libraries(HLas_bench_grid PRIVATE HLas)
 add_executable(HLas_test_sidecar
     test_sidecar.cpp
     test_sidecar_lite.cpp
+    test_reclassify.cpp
     test_sidecar_main.cpp
 )
 target_link_libraries(HLas_test_sidecar PRIVATE HLas)
@@ -69,6 +71,11 @@ target_link_libraries(HLas_test_sidecar PRIVATE HLas)
 # A/B mot föregående version. Bara API som finns i båda.
 add_executable(HLas_bench_ab bench_ab.cpp)
 target_link_libraries(HLas_bench_ab PRIVATE HLas)
+
+# Omklassning i cachen: ormar med out_id och set_classification, hela filen,
+# och BuildSidecar som jämförelse.
+add_executable(HLas_bench_reclassify bench_reclassify.cpp)
+target_link_libraries(HLas_bench_reclassify PRIVATE HLas)
 
 # DLL:erna bredvid de körbara — se hlas_stage_runtime_dlls i rot-CMakeLists.
 hlas_stage_runtime_dlls(${CMAKE_CURRENT_SOURCE_DIR})

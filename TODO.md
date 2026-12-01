@@ -3,7 +3,7 @@
 Avklarat arbete ligger i [doc/CHANGELOG.md](doc/CHANGELOG.md).
 Utredningar som ännu inte blivit kod ligger i [doc/plans/](doc/plans/).
 
-## 1.2.0
+## 1.3.0
 
 ### Vågformsformaten — punktformat 4, 5, 9 och 10 komprimerade
 
@@ -75,8 +75,10 @@ funktionalitet:
       då försvinner punkter tyst ur en sållad fråga. En checksumma över bara
       cellindexet skulle räcka (~0,3 ms för 140 M punkter) medan en över hela
       filen kostar en genomläsning och därmed hela poängen med 0 ms-öppningen.
-      Ohanterat tills vidare: cachen är regenererbar, och den skrivs atomiskt
-      med `.tmp` + rename, så delskrivningar är redan uteslutna.
+      Ohanterat tills vidare: `BuildSidecar` skriver atomiskt med `.tmp` +
+      rename. En omklassning (`set_classification`) skrivs däremot på plats
+      utan skydd mot avbrott, och den finns bara i cachen — en ombyggnad
+      återställer cachen men tar omklassningen med sig.
 
 ⛔ **Två punkter ströks när 1.1.5 skrevs, och skälet står här så de inte kommer
 tillbaka.** Båda var optimeringar av v3:s form som v4 gjorde ointressanta:
@@ -179,6 +181,15 @@ proxyfelet på en fil med fler än två klasser.
       8.22) bygger det och sviten går, men för MSVC finns inget libcurl på
       maskinen, så `src/net/` har aldrig kompilerats med MSVC — och releasen har
       därför inget `-net`-paket för MSVC.
+- [ ] **Den delade och den skrivbara mappningen på POSIX är skrivna blint.**
+      `MapMode::SharedRead` (`MAP_SHARED`) och `MapMode::Write` (`O_RDWR`,
+      `PROT_READ|PROT_WRITE`, `MAP_SHARED`) i `src/core/file_io.cpp` är bara
+      prövade på Windows. Att en öppen läsare ser skrivningen direkt hänger på
+      `MAP_SHARED`; kör `test_file_io`, `test_sidecar_lite` och
+      `test_reclassify` på Linux och macOS. ⚠️ På Linux fäller proven inte en
+      `MAP_PRIVATE` i `SharedRead`: Linux visar ändringen ändå i sidor läsaren
+      inte själv skrivit. Det som prövas där är att skrivningen syns, inte att
+      den syns av rätt skäl.
 - [ ] **Proven mot den lokala HTTP-servern är bara körda på Windows.** Serverns
       POSIX-gren i `tests/test_net_errors.cpp` — `MSG_NOSIGNAL`, och
       `SO_NOSIGPIPE` på macOS — är skriven blint och har aldrig kompilerats.
@@ -213,7 +224,7 @@ ingen cache alls. Rättat i 1.1.4. Se [doc/CHANGELOG.md](doc/CHANGELOG.md).)*
 ## Medvetet uppskjutet
 
 **Punktformat 4, 5, 9 och 10 kan varken läsas eller skrivas komprimerade** — planerat
-till 1.2.0, se överst.
+till 1.3.0, se överst.
 
 | codec | krävs av | avkodare | kodare |
 |---|---|---|---|
@@ -234,3 +245,15 @@ Läsaren avvisar dem numera med `LazNotSupported` i stället för att tyst hoppa
 ström, så ett överhoppat item flyttar allt som ligger efter, och filen lästes
 utan fel men till skräp. FULL avvisar dem av samma skäl i stället för att tappa
 fält. Blir det aktuellt behövs en fil att mäta mot först.
+
+**Omklassningen skrivs inte tillbaka till källan.** `Reader::set_classification()`
+skriver bara i cachen, och `BuildSidecar()` skriver över det. Ska en omklassning
+överleva en ombyggnad, eller nå andra verktyg, måste den skrivas till källfilen.
+
+- [ ] **Id:na är cachens positioner, inte källans.** Cachen lovar ingen
+      indexmotsvarighet, så en återskrivning behöver punktens plats i källan —
+      ett källindex per punkt, eller en matchning på koordinat.
+- [ ] **En `.laz` går inte att skriva på plats.** Klassen ligger i en aritmetisk
+      ström; en ändrad klass ändrar allt som följer i chunken, så vägen är en ny
+      fil via `LazWriter` i FULL. En `.las` går att skriva på plats, men i
+      punktformat 0–5 ryms bara klass 0–31.

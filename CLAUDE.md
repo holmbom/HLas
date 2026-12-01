@@ -138,7 +138,10 @@ räknades annars som klass 34 och blev osynlig för `accepted[2]`.
 Format 6–10 har en egen klassbyte och maskas inte, så klasser över 31 bevaras.
 
 Cachen lagrar den **maskade** klassen — maskningen sker en gång, när punkterna
-plockas ur källan i `BuildSidecar()`.
+plockas ur källan i `BuildSidecar()`. Undantaget är en omklassning med
+`set_classification()`: den skriver hela byten, så efter den kan cachen för en
+källa i format 0–5 bära klasser över 31. `Cache::Off` visar då källans maskade
+klass, se "Skriva klasser i cachen".
 - `get_xyz_filtered(start, count, classification, x, y, z)` — XYZ filtered by single class
 
 ### Spatial polygon filtering
@@ -178,7 +181,8 @@ filtrerad fråga.
 Finns en cache läses histogrammet **ur dess header** (`uint32[256]`), alltså ett
 minnesuppslag i stället för en skanning: 43,9 → 0,000 ms på autzen och 581 → 0 ms
 på laserrutan. Ordningen är cache → källa, och svaret är detsamma oavsett vilken väg
-som gav det. ⚠️ Det räckte inte att LAGRA det — 1.1.4:s första utkast skrev
+som gav det — utom efter en omklassning, som bara finns i cachen (se "Skriva klasser
+i cachen"). ⚠️ Det räckte inte att LAGRA det — 1.1.4:s första utkast skrev
 histogrammet till headern och lät `get_classification_histogram()` skanna ändå,
 alltså exakt samma fel som 1.1.3 gjorde med indexet.
 - `get_classification_histogram_polygon(counts[256], poly_x, poly_y, num_verts)` — per-class point count within polygon
@@ -350,6 +354,64 @@ snabbare (autzen 4,8 → 3,5 s, laserrutan 62,3 → 44,9 s).
 
 Provet ligger i [tests/bench_ab.cpp](tests/bench_ab.cpp) och använder bara API som
 finns i båda versionerna, så det som mäts är implementationen och inte anropet.
+
+### Skriva klasser i cachen
+
+HLas vet ingenting om vad som ska klassas om. Det ger två verktyg, och
+anroparen avgör resten:
+
+```cpp
+uint64_t n = r.get_xyzc_polygon(0, cap, px, py, nv, x, y, z, c,
+                                -1, nullptr, nullptr, id);   // id = läsarens index
+// ... anroparen väljer ut sel[] ur träffarna ...
+r.set_classification(sel.data(), cls.data(), sel.size());
+```
+
+- `out_id` (sista parametern i `get_xyzc_polygon`) är punktens index i läsaren,
+  samma index som `get_xyz(i)` och `get_classification(i)` tar. Det skrivs under
+  samma tak som de övriga utdata. Med en cache gäller det tills cachen byggs om.
+- `set_classification(id, cls, n)` skriver `cls[k]` till punkten `id[k]` i
+  **cachen** och uppdaterar headerns histogram. Källan rörs aldrig.
+- `uses_sidecar()` säger om läsaren är cache-backad. Ett id ur en cache-backad
+  läsare gäller i en annan bara om också den är cache-backad på samma cache — en
+  läsare som tyst föll tillbaka på källan har källans index.
+
+**Det fungerar medan cachen är öppen**, i den här läsaren och i andra, och alla
+ser de nya klasserna direkt utan att öppnas om. Cachens läsare mappar med
+`MapMode::SharedRead` (delad skrivning, `MAP_SHARED`), och skrivningen öppnar
+filen en gång till i `MapMode::Write`. Varje punkt är en läs-modifiera-skriv av
+högst två byte (`bitwrite8` i [sidecar_lite.cpp](src/manager/sidecar_lite.cpp)),
+och en punkt som redan har klassen hoppas över.
+
+⛔ **`.hlz`-formatet är oförändrat.** Det som skrivs är klassbitarna och
+histogrammet, på sina befintliga platser. Fingeravtryck, storlek, skala och
+offset rörs inte, så cachen hör till källan även efteråt.
+
+⛔ **Alla id kontrolleras innan något skrivs.** Ett id utanför läsaren, nollpekare
+och en läsare utan cache ger `InvalidArgument`, och ingenting är skrivet. Ett fel
+när cachen ska öppnas för skrivning — skrivskyddad, en annan skrivare har den, eller
+byggd om under sökvägen — ger `FileOpenFailed` med texten i `last_error()`.
+
+**Verktyg, inte garantier.** Anroparen ansvarar för:
+- inga frågor mot cachen från andra trådar medan ett anrop pågår,
+- inga två skrivare samtidigt — på Windows nekas en andra skrivare av
+  delningsläget, på POSIX gör ingenting det,
+- ingen `BuildSidecar()` medan läsare som ska skriva är öppna: id:na gäller den
+  gamla filen. Skrivaren jämför filidentiteten (volym och filindex, `st_dev` och
+  `st_ino`) med läsarens mappning och skriver ingenting i en ombyggd fil, men
+  läsaren måste ändå öppnas om.
+
+HLas har **inget skydd mot avbrott** och ingen markering att cachen är redigerad.
+Kraschar programmet mitt i en skrivning kan histogrammet bli fel. Bryts det mitt i
+histogrammet stämmer dess summa inte längre med punktantalet, och då avvisas cachen
+vid nästa `open()` — tyst, med återfall till källan, och omklassningarna syns inte
+längre. Botemedlet är `BuildSidecar()`. Och `BuildSidecar()` skriver över varje omklassning, eftersom
+klasserna läses ur källan på nytt.
+
+Proven: [test_reclassify.cpp](tests/test_reclassify.cpp) genom det publika API:t,
+`reclassify()` i [test_sidecar_lite.cpp](tests/test_sidecar_lite.cpp) på varje
+punkt i de syntetiska fallen, och [bench_reclassify.cpp](tests/bench_reclassify.cpp)
+för farten.
 
 ### CopcReader — partiell läsning ur COPC
 `Reader::open()` packar upp hela filen (~10 s för 10,6 M punkter). `CopcReader` läser
@@ -819,6 +881,14 @@ och alla sex är lätta att återinföra:
   En ännu öppen `ifstream` blockerar dessutom raderingen — den öppnar utan
   `FILE_SHARE_DELETE` och har ingen flagga för det, så strömmen måste stängas
   först.
+
+⛔ **Cachens läsare delar skrivning, källfilerna gör det inte.** `MapMode::SharedRead`
+i [file_io.cpp](src/core/file_io.cpp) lägger till `FILE_SHARE_WRITE`, så att
+`set_classification()` kan öppna cachen i `MapMode::Write` medan läsare har den
+öppen. En `MapMode::Read` nekas medan skrivaren är öppen, och skrivaren delar inte
+skrivning, så en andra skrivare nekas. En äldre HLas som har cachen öppen i `Read`
+stänger alltså ute skrivaren. På POSIX finns inget delningsläge; där är det
+`MAP_SHARED` som gör att läsarna ser skrivningen, och den grenen är skriven blint.
 
 Ett `BUILD_SHARED_LIBS=ON`-bygge kräver dessutom två saker som Linux får gratis,
 båda i rot-CMakeLists: `CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS` — utan exporter ur en

@@ -126,7 +126,9 @@ public:
     uint64_t count() const { return h_.point_count; }
     const SidecarHeader& header() const { return h_; }
 
-    // Klassräkningen som den låg när cachen byggdes. O(1) — det är hela poängen:
+    // Klassräkningen i cachen: satt när den byggdes och uppdaterad av
+    // set_classes(). Läst ur mappningen, så en skrivning syns direkt. O(1) —
+    // det är hela poängen:
     // en skanning kostar 141 ms på autzen och 1,8 s på en nationell laserruta,
     // och den är dessutom LÅNGSAMMARE än att skanna källan, eftersom punkten är
     // bitpackad med koordinaterna interfolierade med klassen.
@@ -178,6 +180,13 @@ public:
     // att använda för accepted[256] — se TODO.
     uint8_t class_in_cell(const Cell& c, uint32_t k) const;
 
+    // Skriver `cls[k]` som klass för punkten `id[k]`, och uppdaterar
+    // histogrammet. Öppnar cachen en gång till i MapMode::Write och skriver
+    // genom den; den egna mappningen (SharedRead) ser ändringen direkt.
+    // Id:na är redan kontrollerade av anroparen (< count()). Rör bara
+    // klassbitarna och histogrammet — formatet är oförändrat.
+    ErrorCode set_classes(const uint64_t* id, const uint8_t* cls, uint64_t n);
+
     // Punkt `i` i cachens egen ordning. Slår upp cellen med binärsökning.
     bool point(uint64_t i, int32_t& x, int32_t& y, int32_t& z, uint8_t& cl) const;
 
@@ -191,6 +200,7 @@ private:
     ErrorCode open_impl(const char* path, const SidecarHeader& expect);
 
     MappedFile     file_;
+    std::string    path_;                   // för set_classes
     SidecarHeader  h_{};
     const uint32_t* hist_     = nullptr;
     const uint32_t* row_start_ = nullptr;   // ny + 1

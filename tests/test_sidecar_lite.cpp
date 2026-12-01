@@ -60,6 +60,139 @@ struct Key {
     }
 };
 
+// Var punktdatan börjar i filen. Layouten är
+//   header(1152) | row_start(ny+1)*4 | cx*4 | off*(cc+1)*8
+//                | min_z*4 | dx*4 | dy*4 | bx | by | bz | data
+size_t data_offset(const std::vector<uint8_t>& file) {
+    uint64_t cc = 0; std::memcpy(&cc, file.data() + 16, 8);
+    uint32_t ny = 0; std::memcpy(&ny, file.data() + 28, 4);
+    return 1152 + (size_t(ny) + 1) * 4 + size_t(cc) * 4 + (size_t(cc) + 1) * 8
+         + size_t(cc) * 4 * 3 + size_t(cc) * 3;
+}
+
+// Omklassning genom set_classes, prövad mot en öppen läsare.
+//
+// Varje punkt får en ny klass — alltså en bitwrite8 på varje bitposition
+// formatet har i just det här fallet, med varje förskjutning inom byten. Sedan
+// måste fyra saker hålla:
+//   1. x, y och z är oförändrade för varje punkt (en bitwrite8 som skriver hela
+//      q[1] ändrar grannens x),
+//   2. klassen är den nya, och class_in_cell håller med point_in_cell,
+//   3. histogrammet är lika med en omräkning (ett hoppat delta syns här),
+//   4. allt i filen utom klassbitarna och histogrammet är bytevis oförändrat.
+// Läsaren öppnas aldrig om: den ska se skrivningen genom sin egen mappning.
+int reclassify(HLas::detail::SidecarReader& r, const std::string& path) {
+    int fails = 0;
+    using HLas::detail::ErrorCode;
+    const uint64_t n = r.count();
+
+    struct P { int32_t x, y, z; uint8_t c; };
+    std::vector<P> before(static_cast<size_t>(n));
+    for (uint64_t i = 0; i < n; ++i) {
+        P& p = before[size_t(i)];
+        CHECK(r.point(i, p.x, p.y, p.z, p.c));
+    }
+    const std::vector<uint8_t> file0 = testdata::read_file(path);
+    CHECK(file0.size() > 1152);
+    if (file0.size() <= 1152) return fails;
+
+    // Klassbitarnas plats i filen, bit för bit.
+    const size_t doff = data_offset(file0);
+    std::vector<uint8_t> class_mask(file0.size(), 0);
+    for (uint64_t ci = 0; ci < r.cell_count(); ++ci) {
+        const auto c = r.cell(ci);
+        const uint64_t stride = uint64_t(c.bx) + c.by + c.bz + 8;
+        for (uint32_t k = 0; k < c.n; ++k) {
+            const uint64_t at = uint64_t(doff) * 8 + c.bitpos + k * stride
+                              + c.bx + c.by + c.bz;
+            for (uint64_t b = at; b < at + 8; ++b)
+                if (b / 8 < class_mask.size()) class_mask[size_t(b / 8)] |= uint8_t(1u << (b % 8));
+        }
+    }
+    for (size_t b = 128; b < 1152; ++b) class_mask[b] = 0xFF;     // histogrammet
+
+    // A. Alla punkter i stigande ordning, med en klass som beror på indexet.
+    //    Några får samma klass som förut och ska hoppas över.
+    std::vector<uint64_t> ids(static_cast<size_t>(n));
+    std::vector<uint8_t>  cls(static_cast<size_t>(n));
+    std::vector<uint8_t>  want(static_cast<size_t>(n));
+    for (uint64_t i = 0; i < n; ++i) {
+        ids[size_t(i)] = i;
+        cls[size_t(i)] = uint8_t((i * 37 + 11) & 0xFF);
+        want[size_t(i)] = cls[size_t(i)];
+    }
+    CHECK(r.set_classes(ids.data(), cls.data(), n) == ErrorCode::Ok);
+
+    // B. Omvänd ordning, med dubbletter och hopp över cellgränser: var tredje
+    //    punkt bakifrån, och varje sådan punkt två gånger — den sista vinner.
+    ids.clear(); cls.clear();
+    for (uint64_t i = n; i-- > 0; ) {
+        if (i % 3 != 0) continue;
+        ids.push_back(i); cls.push_back(uint8_t((i * 13 + 5) & 0xFF));
+        ids.push_back(i); cls.push_back(uint8_t((i * 29 + 200) & 0xFF));
+        want[size_t(i)] = uint8_t((i * 29 + 200) & 0xFF);
+    }
+    // Och en punkt i varannan cell, framifrån, så att varje id lämnar cellen.
+    for (uint64_t ci = 0; ci < r.cell_count(); ci += 2) {
+        const auto c = r.cell(ci);
+        const uint64_t i = c.first + c.n / 2;
+        ids.push_back(i); cls.push_back(uint8_t(255 - (ci & 0xFF)));
+        want[size_t(i)] = uint8_t(255 - (ci & 0xFF));
+    }
+    CHECK(r.set_classes(ids.data(), cls.data(), uint64_t(ids.size())) == ErrorCode::Ok);
+
+    // n == 0 och tomma pekare rör ingenting.
+    CHECK(r.set_classes(nullptr, nullptr, 0) == ErrorCode::Ok);
+
+    // 1 och 2, genom läsarens egen mappning.
+    uint64_t moved = 0, wrong = 0, disagree = 0;
+    uint32_t recount[256] = {};
+    for (uint64_t ci = 0; ci < r.cell_count(); ++ci) {
+        const auto c = r.cell(ci);
+        for (uint32_t k = 0; k < c.n; ++k) {
+            const uint64_t i = c.first + k;
+            int32_t x, y, z; uint8_t cl;
+            r.point_in_cell(c, k, x, y, z, cl);
+            const P& p = before[size_t(i)];
+            if (x != p.x || y != p.y || z != p.z) ++moved;
+            if (cl != want[size_t(i)]) ++wrong;
+            if (r.class_in_cell(c, k) != cl) ++disagree;
+            ++recount[cl];
+        }
+    }
+    CHECK(moved == 0);
+    CHECK(wrong == 0);
+    CHECK(disagree == 0);
+
+    // 3.
+    CHECK(std::memcmp(recount, r.histogram(), sizeof recount) == 0);
+
+    // 4.
+    const std::vector<uint8_t> file1 = testdata::read_file(path);
+    CHECK(file1.size() == file0.size());
+    if (file1.size() == file0.size()) {
+        uint64_t stray = 0;
+        for (size_t b = 0; b < file0.size(); ++b)
+            if ((file0[b] ^ file1[b]) & ~class_mask[b]) ++stray;
+        CHECK(stray == 0);
+    }
+
+    // Och en ny läsare ser samma sak som den gamla.
+    HLas::detail::SidecarReader r2;
+    HLas::detail::SidecarHeader expect = r.header();
+    CHECK(r2.open(path.c_str(), expect) == ErrorCode::Ok);
+    if (r2.is_open()) {
+        CHECK(std::memcmp(r2.histogram(), r.histogram(), 256 * 4) == 0);
+        uint64_t differ = 0;
+        for (uint64_t i = 0; i < n; i += 7) {
+            int32_t x, y, z; uint8_t cl;
+            if (!r2.point(i, x, y, z, cl) || cl != want[size_t(i)]) ++differ;
+        }
+        CHECK(differ == 0);
+    }
+    return fails;
+}
+
 HLas::detail::SidecarHeader meta_for(uint64_t n) {
     HLas::detail::SidecarHeader m;
     m.point_count = n;
@@ -163,6 +296,10 @@ int round_trip(const char* label, std::vector<SidecarPoint> in) {
                std::fclose(f);
                return sz / double(n);
            }());
+
+    // 5. Omklassning i den öppna cachen.
+    fails += reclassify(r, path);
+
     r.close();
     testdata::remove_utf8(path);
     return fails;
@@ -318,14 +455,11 @@ int test_sidecar_lite() {
             std::vector<uint8_t> t(good.begin(), good.end() - 8);
             try_bytes("en cache utan slack på slutet", t);
         }
-        // Bitbredderna ligger sist i celltabellen. Layouten är
-        //   header(1152) | row_start(ny+1)*4 | cx*4 | off*(cc+1)*8
-        //                | min_z*4 | dx*4 | dy*4 | bx | by | bz | data
+        // Bitbredderna ligger sist i celltabellen, direkt före punktdatan —
+        // bx, by och bz är en byte per cell vardera (se data_offset).
         uint64_t cc = 0; std::memcpy(&cc, good.data() + 16, 8);
         uint32_t ny = 0; std::memcpy(&ny, good.data() + 28, 4);
-        const size_t bx_at = 1152 + (size_t(ny) + 1) * 4 + size_t(cc) * 4
-                           + (size_t(cc) + 1) * 8 + size_t(cc) * 4
-                           + size_t(cc) * 4 + size_t(cc) * 4;
+        const size_t bx_at = data_offset(good) - size_t(cc) * 3;
         CHECK(cc > 0);
         CHECK(bx_at + 3 * cc <= good.size());
 

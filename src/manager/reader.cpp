@@ -11,6 +11,8 @@
 #include <cstdio>
 #include <cstring>
 #include <cmath>
+#include <new>
+#include <string>
 #include <thread>
 #include <atomic>
 #include <vector>
@@ -59,6 +61,7 @@ const char* status_message(Status s) {
         case Status::InvalidPointRecordLength: return "Invalid point record length";
         case Status::CorruptFile:            return "Corrupt file";
         case Status::LazNotSupported:        return "LAZ not supported in this build";
+        case Status::InvalidArgument:        return "Invalid argument";
     }
     return "Unknown error";
 }
@@ -493,6 +496,10 @@ bool Reader::is_open() const {
     return impl_ && impl_->is_open;
 }
 
+bool Reader::uses_sidecar() const {
+    return impl_ && impl_->has_index();
+}
+
 const std::string& Reader::last_error() const {
     static const std::string empty;
     return impl_ ? impl_->last_error : empty;
@@ -651,7 +658,8 @@ uint64_t Reader::get_xyzc_polygon(uint64_t start, uint64_t count,
                                    uint8_t* out_classification,
                                    int classification,
                                    const bool* accepted,
-                                   const uint8_t* stride) const {
+                                   const uint8_t* stride,
+                                   uint64_t* out_id) const {
     if (!impl_) return 0;
     impl_->begin_call();
     if (num_vertices < 3) return 0;
@@ -666,9 +674,10 @@ uint64_t Reader::get_xyzc_polygon(uint64_t start, uint64_t count,
         if (poly_y[v] > bbox_max_y) bbox_max_y = poly_y[v];
     }
 
-    // Samma tak som i get_xyz_polygon, och av samma skäl.
+    // Samma tak som i get_xyz_polygon, och av samma skäl. Det gäller också
+    // out_id, som skrivs på samma plats som de övriga utdata.
     uint64_t out = 0;
-    auto body = [&](uint64_t, int32_t ix, int32_t iy, int32_t iz, uint8_t cl) -> bool {
+    auto body = [&](uint64_t i, int32_t ix, int32_t iy, int32_t iz, uint8_t cl) -> bool {
         if (out >= count) return false;
         const double x = ix * h.x_scale + h.x_offset;
         const double y = iy * h.y_scale + h.y_offset;
@@ -679,6 +688,7 @@ uint64_t Reader::get_xyzc_polygon(uint64_t start, uint64_t count,
         out_y[out] = y;
         out_z[out] = iz * h.z_scale + h.z_offset;
         out_classification[out] = cl;
+        if (out_id) out_id[out] = i;
         ++out;
         return true;
     };
@@ -708,6 +718,7 @@ Status Reader::get_classification_histogram(uint64_t counts[256]) const {
     //
     // ⚠️ Anroparen får INTE veta vilken väg som svarade — därför måste de ge
     // samma svar. Provet som jämför cachens histogram mot källans är garantin.
+    // Undantaget är en cache som klassats om: då gäller cachens klasser.
     if (impl_->has_index()) {
         const uint32_t* h = impl_->sidecar.histogram();
         if (h) {
@@ -749,6 +760,62 @@ Status Reader::get_classification_histogram_polygon(uint64_t counts[256],
                 ++counts[cl];
         });
     return Status::Ok;
+}
+
+Status Reader::set_classification(const uint64_t* id, const uint8_t* cls, uint64_t n) {
+    if (!impl_) return Status::FileOpenFailed;   // flyttad-från
+    impl_->begin_call();
+
+    // Bara cachen skrivs. Källan rörs aldrig, och utan cache finns ingenting
+    // som id:na pekar in i.
+    if (!impl_->has_index()) {
+        impl_->last_error = "ingen cache i bruk; klasser skrivs bara i cachen — "
+                            "bygg den med BuildSidecar() och öppna med Cache::Fast";
+        return Status::InvalidArgument;
+    }
+    if (n == 0) return Status::Ok;
+    if (!id || !cls) {
+        impl_->last_error = "id och cls får inte vara nullptr när n > 0";
+        return Status::InvalidArgument;
+    }
+
+    // ⛔ ALLA id kontrolleras innan något skrivs. Ett ogiltigt id mitt i listan
+    // får inte lämna cachen halvt omklassad.
+    const uint64_t total = impl_->point_count();
+    for (uint64_t k = 0; k < n; ++k) {
+        if (id[k] >= total) {
+            impl_->last_error = "id " + std::to_string(id[k]) +
+                                " finns inte; läsaren har " + std::to_string(total) +
+                                " punkter. Ingenting skrevs";
+            return Status::InvalidArgument;
+        }
+    }
+
+    detail::ErrorCode ec;
+    try {
+        ec = impl_->sidecar.set_classes(id, cls, n);
+    } catch (const std::bad_alloc&) {
+        ec = detail::ErrorCode::FileOpenFailed;
+    }
+    if (ec == detail::ErrorCode::Ok) return Status::Ok;
+
+    switch (ec) {
+        case detail::ErrorCode::FileOpenFailed:
+        case detail::ErrorCode::FileNotFound:
+            impl_->last_error = "cachen gick inte att öppna för skrivning: den är "
+                                "skrivskyddad, borttagen, eller har en annan "
+                                "skrivare den öppen";
+            break;
+        case detail::ErrorCode::InvalidSignature:
+            impl_->last_error = "cachen på disken är inte den läsaren öppnade — "
+                                "den har byggts om; öppna läsaren igen. "
+                                "Ingenting skrevs";
+            break;
+        default:
+            impl_->last_error = "cachen gick inte att skriva";
+            break;
+    }
+    return Status::FileOpenFailed;
 }
 
 DemResult Reader::generate_dem(const double* poly_x, const double* poly_y,
